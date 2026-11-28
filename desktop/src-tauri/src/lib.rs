@@ -184,6 +184,18 @@ pub fn run() {
             if let Some(state) = app_handle.try_state::<BackendState>() {
                 if let Ok(mut guard) = state.child.lock() {
                     if let Some(mut child) = guard.take() {
+                        #[cfg(unix)]
+                        {
+                            let _ = Command::new("kill")
+                                .args(["-TERM", &child.id().to_string()])
+                                .status();
+                            for _ in 0..25 {
+                                match child.try_wait() {
+                                    Ok(Some(_)) => return,
+                                    _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+                                }
+                            }
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                     }

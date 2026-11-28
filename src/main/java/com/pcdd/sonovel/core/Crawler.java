@@ -25,13 +25,13 @@ import lombok.Data;
 import lombok.SneakyThrows;
 import me.tongfei.progressbar.ProgressBar;
 
-import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,6 +46,12 @@ import static org.fusesource.jansi.AnsiRenderer.render;
  * Created at 2021/6/10
  */
 public class Crawler {
+
+    public static class PausedException extends RuntimeException {
+        public PausedException(String message) {
+            super(message);
+        }
+    }
 
     @FunctionalInterface
     public interface ProgressListener {
@@ -87,23 +93,29 @@ public class Crawler {
     }
 
     public CrawlOutcome crawlWithProgress(String bookUrl, AtomicBoolean cancelled, ProgressListener listener) {
-        return crawlWithProgress(bookUrl, null, cancelled, listener);
+        return crawlWithProgress(bookUrl, null, null, cancelled, listener);
     }
 
     public CrawlOutcome crawlWithProgress(String bookUrl, String taskId, AtomicBoolean cancelled, ProgressListener listener) {
-        if (cancelled != null && cancelled.get()) {
-            throw new CancellationException("任务已取消");
-        }
+        return crawlWithProgress(bookUrl, taskId, null, cancelled, listener);
+    }
+
+    public CrawlOutcome crawlWithProgress(
+            String bookUrl,
+            String taskId,
+            AtomicBoolean paused,
+            AtomicBoolean cancelled,
+            ProgressListener listener
+    ) {
+        checkInterrupt(paused, cancelled);
         emitProgress(listener, "toc", 0, 0, 0, 0, "正在解析目录与书籍信息...");
         TocParser tocParser = new TocParser(config);
         List<Chapter> toc = tocParser.parseAll(bookUrl);
         if (CollUtil.isEmpty(toc)) {
             throw new IllegalStateException("源站章节目录为空，中止下载");
         }
-        if (cancelled != null && cancelled.get()) {
-            throw new CancellationException("任务已取消");
-        }
-        return crawlInternal(bookUrl, toc, taskId, cancelled, listener);
+        checkInterrupt(paused, cancelled);
+        return crawlInternal(bookUrl, toc, taskId, paused, cancelled, listener);
     }
 
     /**
@@ -115,7 +127,7 @@ public class Crawler {
      */
     @SneakyThrows
     public double crawl(String bookUrl, List<Chapter> toc) {
-        return crawlInternal(bookUrl, toc, null, null, null).getTotalTimeSeconds();
+        return crawlInternal(bookUrl, toc, null, null, null, null).getTotalTimeSeconds();
     }
 
     public static String resolveBookCacheDirName(String bookName, String author, String extName, String taskId, int preserveChapterCache) {
@@ -131,8 +143,45 @@ public class Crawler {
         return "." + base + "." + suffix;
     }
 
+    public static long writeChapterAtomic(File targetFile, String content) {
+        if (content == null) return 0L;
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        Path target = targetFile.toPath();
+        Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+        try {
+            File parent = targetFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                FileUtil.mkdir(parent);
+            }
+            Files.write(tmp, bytes);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException ignored) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return bytes.length;
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            throw new UncheckedIOException("写入章节文件失败: " + targetFile.getAbsolutePath(), e);
+        }
+    }
+
+    public static boolean isChapterCached(File targetFile) {
+        return targetFile != null && targetFile.exists() && targetFile.isFile() && targetFile.length() > 0;
+    }
+
     @SneakyThrows
-    private CrawlOutcome crawlInternal(String bookUrl, List<Chapter> toc, String taskId, AtomicBoolean cancelled, ProgressListener listener) {
+    private CrawlOutcome crawlInternal(
+            String bookUrl,
+            List<Chapter> toc,
+            String taskId,
+            AtomicBoolean paused,
+            AtomicBoolean cancelled,
+            ProgressListener listener
+    ) {
         digitCount = String.valueOf(toc.size()).length();
         Book book = new BookParser(config).parse(bookUrl);
         BookContext.set(book);
@@ -160,6 +209,8 @@ public class Crawler {
                 }
                 return CrawlOutcome.builder().totalTimeSeconds(0).build();
             }
+
+            cleanupStaleTempFiles(dir);
 
             // 先初始化 ChapterParser，使 rule.crawl 生效与否反映到 config 中，再计算真实并发上限
             ChapterParser chapterParser = new ChapterParser(config);
@@ -201,14 +252,20 @@ public class Crawler {
             AtomicLong lastEmitAt = new AtomicLong(0);
             AtomicReference<Throwable> fatalError = new AtomicReference<>();
 
-            // IO 密集任务，瓶颈在网络和磁盘而不是 CPU
+            // IO 密集任务，瓶颈在网络和磁盘而不是 CPU；断点续传时跳过已存在非空章节
             try (var limiter = new VirtualThreadLimiter(maxConcurrent)) {
                 toc.forEach(item -> limiter.submit(() -> {
-                    if ((cancelled != null && cancelled.get()) || fatalError.get() != null) {
+                    if (isInterrupted(paused, cancelled) || fatalError.get() != null) {
                         return;
                     }
                     try {
-                        long written = createChapterFile(chapterParser.parse(item), dir);
+                        File targetFile = new File(generateChapterPath(item));
+                        long written;
+                        if (isChapterCached(targetFile)) {
+                            written = targetFile.length();
+                        } else {
+                            written = createChapterFile(chapterParser.parse(item), targetFile, dir);
+                        }
                         if (written > 0) {
                             downloadedBytes.addAndGet(written);
                         }
@@ -248,10 +305,11 @@ public class Crawler {
                 }
                 throw new CancellationException("任务已取消");
             }
+            if (paused != null && paused.get()) {
+                // 暂停或退出程序时保留已下载的章节缓存，供下次续传
+                throw new PausedException("任务已暂停");
+            }
             if (fatalError.get() != null) {
-                if (config.getPreserveChapterCache() == 0 && dir.exists()) {
-                    FileUtil.del(dir);
-                }
                 throw fatalError.get();
             }
 
@@ -287,6 +345,28 @@ public class Crawler {
         }
     }
 
+    private void cleanupStaleTempFiles(File dir) {
+        File[] stale = dir.listFiles(f -> f.isFile() && f.getName().endsWith(".tmp"));
+        if (stale != null) {
+            for (File f : stale) {
+                FileUtil.del(f);
+            }
+        }
+    }
+
+    private boolean isInterrupted(AtomicBoolean paused, AtomicBoolean cancelled) {
+        return (cancelled != null && cancelled.get()) || (paused != null && paused.get());
+    }
+
+    private void checkInterrupt(AtomicBoolean paused, AtomicBoolean cancelled) {
+        if (cancelled != null && cancelled.get()) {
+            throw new CancellationException("任务已取消");
+        }
+        if (paused != null && paused.get()) {
+            throw new PausedException("任务已暂停");
+        }
+    }
+
     private String resolveOutputFileName(Book book, File dir) {
         String ext = config.getExtName().toLowerCase();
         if ("html".equals(ext)) {
@@ -307,25 +387,12 @@ public class Crawler {
         }
     }
 
-    /**
-     * 保存章节并返回写入字节数；若写盘异常则快速失败避免假进度
-     */
-    private long createChapterFile(Chapter chapter, File dir) {
+    private long createChapterFile(Chapter chapter, File targetFile, File dir) {
         if (chapter == null || chapter.getContent() == null) return 0L;
-
-        byte[] bytes = chapter.getContent().getBytes(StandardCharsets.UTF_8);
-        String targetPath = generateChapterPath(chapter);
-        try {
-            if (!dir.exists()) {
-                FileUtil.mkdir(dir);
-            }
-            try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(targetPath))) {
-                fos.write(bytes);
-                return bytes.length;
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException("写入章节文件失败: " + targetPath, e);
+        if (!dir.exists()) {
+            FileUtil.mkdir(dir);
         }
+        return writeChapterAtomic(targetFile, chapter.getContent());
     }
 
     private String generateChapterPath(Chapter chapter) {

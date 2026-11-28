@@ -98,6 +98,8 @@ public class WebServer {
         context.addServlet(TaskQueueServlet.class, "/api/tasks");
         context.addServlet(TaskQueueServlet.class, "/api/tasks/download");
         context.addServlet(TaskQueueServlet.class, "/api/tasks/batch-resolve");
+        context.addServlet(TaskQueueServlet.class, "/api/tasks/pause");
+        context.addServlet(TaskQueueServlet.class, "/api/tasks/resume");
         context.addServlet(TaskQueueServlet.class, "/api/tasks/cancel");
         context.addServlet(TaskQueueServlet.class, "/api/tasks/clear");
         context.addServlet(BookProbeServlet.class, "/api/book/probe");

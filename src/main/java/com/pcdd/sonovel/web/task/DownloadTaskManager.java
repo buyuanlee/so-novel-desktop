@@ -1,6 +1,7 @@
 package com.pcdd.sonovel.web.task;
 
 import cn.hutool.core.bean.BeanUtil;
+import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.NumberUtil;
 import cn.hutool.core.util.StrUtil;
@@ -16,15 +17,21 @@ import com.pcdd.sonovel.web.servlet.DownloadProgressSseServlet;
 import lombok.Data;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 桌面端下载任务队列管理器（支持多书并行与实时速度/大小估算）
+ * 桌面端下载任务队列管理器（支持持久化、重启恢复、断点续传、暂停/继续与多书并发）
  */
 public final class DownloadTaskManager {
 
@@ -34,16 +41,41 @@ public final class DownloadTaskManager {
 
     private final ExecutorService workerPool = Executors.newVirtualThreadPerTaskExecutor();
     private final Object slotLock = new Object();
+    private final Object persistLock = new Object();
     private int activeRunningCount = 0;
 
     private final Map<String, TaskHolder> tasks = new ConcurrentHashMap<>();
     private final List<String> taskOrder = Collections.synchronizedList(new ArrayList<>());
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private final AtomicLong lastPersistAt = new AtomicLong(0L);
+    private volatile Path persistencePath = defaultPersistencePath();
 
     private DownloadTaskManager() {
+        loadAndRestore();
+        Runtime.getRuntime().addShutdownHook(new Thread(this::onJvmShutdown, "sonovel-task-persist-hook"));
     }
 
     public static DownloadTaskManager getInstance() {
         return INSTANCE;
+    }
+
+    private static Path defaultPersistencePath() {
+        return AppConfigLoader.resolveAppHomeDir().resolve("tasks.json");
+    }
+
+    /**
+     * 供单元测试指定临时持久化文件
+     */
+    public synchronized void reconfigurePersistenceForTest(Path path, boolean restore) {
+        this.persistencePath = path;
+        this.tasks.clear();
+        synchronized (this.taskOrder) {
+            this.taskOrder.clear();
+        }
+        this.shuttingDown.set(false);
+        if (restore) {
+            loadAndRestore();
+        }
     }
 
     @Data
@@ -88,8 +120,8 @@ public final class DownloadTaskManager {
         private Integer concurrency;
         private String speedMode;
         private int effectiveConcurrency;
-        private String status;   // QUEUED | RUNNING | DONE | FAILED | CANCELLED
-        private String stage;    // queued | toc | downloading | merging | done | error | cancelled
+        private String status;   // QUEUED | RUNNING | PAUSED | DONE | FAILED | CANCELLED
+        private String stage;    // queued | toc | downloading | merging | paused | done | error | cancelled
         private long index;
         private long total;
         private long downloadedBytes;
@@ -105,9 +137,21 @@ public final class DownloadTaskManager {
         private long updatedAt;
     }
 
+    @Data
+    public static class PersistedTask {
+        private TaskSnapshot snapshot;
+        private DownloadRequest request;
+    }
+
+    @Data
+    public static class PersistedState {
+        private List<PersistedTask> tasks;
+    }
+
     private static class TaskHolder {
         final TaskSnapshot snapshot;
         final DownloadRequest request;
+        final AtomicBoolean paused = new AtomicBoolean(false);
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         volatile long downloadStartedAt = 0L;
 
@@ -163,11 +207,12 @@ public final class DownloadTaskManager {
         snap.setCreatedAt(now);
         snap.setUpdatedAt(now);
 
-        TaskHolder holder = new TaskHolder(snap, req);
+        TaskHolder holder = new TaskHolder(snap, BeanUtil.copyProperties(req, DownloadRequest.class));
         tasks.put(snap.getTaskId(), holder);
         synchronized (taskOrder) {
             taskOrder.add(0, snap.getTaskId());
         }
+        persistNow();
         broadcast(snap);
 
         workerPool.submit(() -> runWithConcurrencySlot(holder));
@@ -202,6 +247,61 @@ public final class DownloadTaskManager {
         return result;
     }
 
+    public TaskSnapshot pause(String taskId) {
+        TaskHolder holder = tasks.get(taskId);
+        if (holder == null) {
+            throw new IllegalArgumentException("任务不存在: " + taskId);
+        }
+        holder.paused.set(true);
+        synchronized (slotLock) {
+            slotLock.notifyAll();
+        }
+        synchronized (holder.snapshot) {
+            String status = holder.snapshot.getStatus();
+            if ("QUEUED".equals(status)) {
+                holder.snapshot.setStatus("PAUSED");
+                holder.snapshot.setStage("paused");
+                holder.snapshot.setEtaSeconds(-1);
+                holder.snapshot.setChaptersPerSecond(0);
+                holder.snapshot.setMessage("已暂停（可随时继续下载）");
+                holder.snapshot.setUpdatedAt(System.currentTimeMillis());
+                persistNow();
+                broadcast(holder.snapshot);
+            } else if ("RUNNING".equals(status)) {
+                holder.snapshot.setMessage("正在暂停并保留已下章节...");
+                holder.snapshot.setUpdatedAt(System.currentTimeMillis());
+                broadcast(holder.snapshot);
+            }
+            return copySnapshot(holder.snapshot);
+        }
+    }
+
+    public TaskSnapshot resume(String taskId) {
+        TaskHolder holder = tasks.get(taskId);
+        if (holder == null) {
+            throw new IllegalArgumentException("任务不存在: " + taskId);
+        }
+        synchronized (holder.snapshot) {
+            String status = holder.snapshot.getStatus();
+            if ("RUNNING".equals(status) || "QUEUED".equals(status)) {
+                return copySnapshot(holder.snapshot);
+            }
+            holder.paused.set(false);
+            holder.cancelled.set(false);
+            holder.downloadStartedAt = 0L;
+            holder.snapshot.setStatus("QUEUED");
+            holder.snapshot.setStage("queued");
+            holder.snapshot.setEtaSeconds(-1);
+            holder.snapshot.setChaptersPerSecond(0);
+            holder.snapshot.setMessage("已重新加入队列，准备断点续传...");
+            holder.snapshot.setUpdatedAt(System.currentTimeMillis());
+            persistNow();
+            broadcast(holder.snapshot);
+        }
+        workerPool.submit(() -> runWithConcurrencySlot(holder));
+        return copySnapshot(holder.snapshot);
+    }
+
     public TaskSnapshot cancel(String taskId) {
         TaskHolder holder = tasks.get(taskId);
         if (holder == null) {
@@ -213,11 +313,15 @@ public final class DownloadTaskManager {
         }
         synchronized (holder.snapshot) {
             String status = holder.snapshot.getStatus();
-            if ("QUEUED".equals(status)) {
+            if ("QUEUED".equals(status) || "PAUSED".equals(status) || "FAILED".equals(status)) {
+                cleanupCacheDirIfNeeded(holder.snapshot);
                 holder.snapshot.setStatus("CANCELLED");
                 holder.snapshot.setStage("cancelled");
+                holder.snapshot.setEtaSeconds(-1);
+                holder.snapshot.setChaptersPerSecond(0);
                 holder.snapshot.setMessage("任务已取消");
                 holder.snapshot.setUpdatedAt(System.currentTimeMillis());
+                persistNow();
                 broadcast(holder.snapshot);
             } else if ("RUNNING".equals(status)) {
                 holder.snapshot.setMessage("正在取消任务...");
@@ -243,6 +347,9 @@ public final class DownloadTaskManager {
                 taskOrder.remove(id);
             }
             removed++;
+        }
+        if (removed > 0) {
+            persistNow();
         }
         return removed;
     }
@@ -295,7 +402,7 @@ public final class DownloadTaskManager {
 
     private void runWithConcurrencySlot(TaskHolder holder) {
         synchronized (slotLock) {
-            while (!holder.cancelled.get()) {
+            while (!holder.cancelled.get() && !holder.paused.get() && !shuttingDown.get()) {
                 int maxBooks = Optional.ofNullable(AppConfigLoader.APP_CONFIG.getMaxConcurrentBooks()).orElse(2);
                 maxBooks = Math.max(1, Math.min(4, maxBooks));
                 if (activeRunningCount < maxBooks) {
@@ -309,6 +416,10 @@ public final class DownloadTaskManager {
                     return;
                 }
             }
+        }
+
+        if (shuttingDown.get()) {
+            return;
         }
 
         try {
@@ -327,11 +438,26 @@ public final class DownloadTaskManager {
         TaskSnapshot snap = holder.snapshot;
         if (holder.cancelled.get()) {
             synchronized (snap) {
+                cleanupCacheDirIfNeeded(snap);
                 snap.setStatus("CANCELLED");
                 snap.setStage("cancelled");
                 snap.setMessage("任务已取消");
                 snap.setUpdatedAt(System.currentTimeMillis());
+                persistNow();
                 broadcast(snap);
+            }
+            return;
+        }
+        if (holder.paused.get()) {
+            if (!shuttingDown.get()) {
+                synchronized (snap) {
+                    snap.setStatus("PAUSED");
+                    snap.setStage("paused");
+                    snap.setMessage("已暂停");
+                    snap.setUpdatedAt(System.currentTimeMillis());
+                    persistNow();
+                    broadcast(snap);
+                }
             }
             return;
         }
@@ -339,15 +465,20 @@ public final class DownloadTaskManager {
         synchronized (snap) {
             snap.setStatus("RUNNING");
             snap.setStage("toc");
-            snap.setMessage("准备解析目录...");
+            snap.setMessage(snap.getIndex() > 0 ? "正在检查已下载章节并续传..." : "准备解析目录...");
             snap.setUpdatedAt(System.currentTimeMillis());
+            persistNow();
             broadcast(snap);
         }
 
         try {
             AppConfig cfg = buildTaskConfig(holder.request, snap);
             Crawler crawler = new Crawler(cfg);
-            Crawler.CrawlOutcome outcome = crawler.crawlWithProgress(snap.getUrl(), snap.getTaskId(), holder.cancelled,
+            Crawler.CrawlOutcome outcome = crawler.crawlWithProgress(
+                    snap.getUrl(),
+                    snap.getTaskId(),
+                    holder.paused,
+                    holder.cancelled,
                     (stage, index, total, downloadedBytes, effectiveConcurrency, message) -> {
                         synchronized (snap) {
                             long now = System.currentTimeMillis();
@@ -366,6 +497,7 @@ public final class DownloadTaskManager {
                                 snap.setMessage(message);
                             }
                             snap.setUpdatedAt(now);
+                            persistThrottled(now);
                             broadcast(snap);
                         }
                     });
@@ -394,15 +526,31 @@ public final class DownloadTaskManager {
                 snap.setOutputPath(new File(cfg.getDownloadPath(), outcome.getOutputFile()).getAbsolutePath());
                 snap.setMessage("下载完成（耗时 " + snap.getElapsedSeconds() + "s）");
                 snap.setUpdatedAt(System.currentTimeMillis());
+                persistNow();
                 broadcast(snap);
+            }
+        } catch (Crawler.PausedException e) {
+            if (!shuttingDown.get()) {
+                synchronized (snap) {
+                    snap.setStatus("PAUSED");
+                    snap.setStage("paused");
+                    snap.setEtaSeconds(-1);
+                    snap.setChaptersPerSecond(0);
+                    snap.setMessage("已暂停（已保留章节缓存）");
+                    snap.setUpdatedAt(System.currentTimeMillis());
+                    persistNow();
+                    broadcast(snap);
+                }
             }
         } catch (CancellationException e) {
             synchronized (snap) {
                 snap.setStatus("CANCELLED");
                 snap.setStage("cancelled");
                 snap.setEtaSeconds(-1);
+                snap.setChaptersPerSecond(0);
                 snap.setMessage("任务已取消");
                 snap.setUpdatedAt(System.currentTimeMillis());
+                persistNow();
                 broadcast(snap);
             }
         } catch (Throwable t) {
@@ -410,9 +558,151 @@ public final class DownloadTaskManager {
                 snap.setStatus("FAILED");
                 snap.setStage("error");
                 snap.setEtaSeconds(-1);
+                snap.setChaptersPerSecond(0);
                 snap.setMessage(StrUtil.emptyToDefault(t.getMessage(), t.getClass().getSimpleName()));
                 snap.setUpdatedAt(System.currentTimeMillis());
+                persistNow();
                 broadcast(snap);
+            }
+        }
+    }
+
+    private void cleanupCacheDirIfNeeded(TaskSnapshot snap) {
+        if (snap == null || StrUtil.isBlank(snap.getBookName())) return;
+        AppConfig cfg = AppConfigLoader.APP_CONFIG;
+        if (cfg.getPreserveChapterCache() != null && cfg.getPreserveChapterCache() == 1) return;
+        String dirName = Crawler.resolveBookCacheDirName(
+                snap.getBookName(),
+                StrUtil.nullToEmpty(snap.getAuthor()),
+                StrUtil.blankToDefault(snap.getFormat(), "epub"),
+                snap.getTaskId(),
+                0
+        );
+        File dir = new File(cfg.getDownloadPath(), dirName);
+        if (dir.exists()) {
+            FileUtil.del(dir);
+        }
+    }
+
+    private void loadAndRestore() {
+        Path path = persistencePath;
+        if (path == null || !Files.exists(path)) {
+            return;
+        }
+        try {
+            String raw = Files.readString(path, StandardCharsets.UTF_8);
+            if (StrUtil.isBlank(raw)) {
+                return;
+            }
+            PersistedState state = JSONUtil.toBean(raw, PersistedState.class);
+            if (state == null || state.getTasks() == null) {
+                return;
+            }
+
+            List<TaskHolder> toResume = new ArrayList<>();
+            for (PersistedTask item : state.getTasks()) {
+                if (item == null || item.getSnapshot() == null || StrUtil.isBlank(item.getSnapshot().getTaskId())) {
+                    continue;
+                }
+                TaskSnapshot snap = item.getSnapshot();
+                DownloadRequest req = item.getRequest() != null ? item.getRequest() : requestFromSnapshot(snap);
+                boolean interrupted = "RUNNING".equals(snap.getStatus()) || "QUEUED".equals(snap.getStatus());
+                if (interrupted) {
+                    snap.setStatus("QUEUED");
+                    snap.setStage("queued");
+                    snap.setEtaSeconds(-1);
+                    snap.setChaptersPerSecond(0);
+                    snap.setMessage("上次未完成，启动后自动续传...");
+                }
+                TaskHolder holder = new TaskHolder(snap, req);
+                tasks.put(snap.getTaskId(), holder);
+                synchronized (taskOrder) {
+                    taskOrder.add(snap.getTaskId());
+                }
+                if (interrupted) {
+                    toResume.add(holder);
+                }
+            }
+
+            // 按提交顺序逆序恢复（taskOrder 头部是最新任务，提交队列按创建时间升序）
+            for (int i = toResume.size() - 1; i >= 0; i--) {
+                TaskHolder holder = toResume.get(i);
+                workerPool.submit(() -> runWithConcurrencySlot(holder));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private DownloadRequest requestFromSnapshot(TaskSnapshot snap) {
+        DownloadRequest req = new DownloadRequest();
+        req.setUrl(snap.getUrl());
+        req.setSourceId(snap.getSourceId());
+        req.setSourceName(snap.getSourceName());
+        req.setBookName(snap.getBookName());
+        req.setAuthor(snap.getAuthor());
+        req.setFormat(snap.getFormat());
+        req.setLanguage(snap.getLanguage());
+        req.setConcurrency(snap.getConcurrency());
+        req.setSpeedMode(snap.getSpeedMode());
+        return req;
+    }
+
+    private void onJvmShutdown() {
+        shuttingDown.set(true);
+        for (TaskHolder holder : tasks.values()) {
+            if ("RUNNING".equals(holder.snapshot.getStatus()) || "QUEUED".equals(holder.snapshot.getStatus())) {
+                holder.paused.set(true);
+            }
+        }
+        synchronized (slotLock) {
+            slotLock.notifyAll();
+        }
+        persistNow();
+    }
+
+    private void persistThrottled(long now) {
+        long prev = lastPersistAt.get();
+        if (now - prev >= 1500 && lastPersistAt.compareAndSet(prev, now)) {
+            persistNow();
+        }
+    }
+
+    public void persistNow() {
+        Path target = persistencePath;
+        if (target == null) return;
+        synchronized (persistLock) {
+            try {
+                Path parent = target.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                List<String> ids;
+                synchronized (taskOrder) {
+                    ids = new ArrayList<>(taskOrder);
+                }
+                List<PersistedTask> list = new ArrayList<>();
+                for (String id : ids) {
+                    TaskHolder holder = tasks.get(id);
+                    if (holder != null) {
+                        PersistedTask pt = new PersistedTask();
+                        synchronized (holder.snapshot) {
+                            pt.setSnapshot(copySnapshot(holder.snapshot));
+                        }
+                        pt.setRequest(BeanUtil.copyProperties(holder.request, DownloadRequest.class));
+                        list.add(pt);
+                    }
+                }
+                PersistedState state = new PersistedState();
+                state.setTasks(list);
+
+                Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+                Files.writeString(tmp, JSONUtil.toJsonStr(state), StandardCharsets.UTF_8);
+                try {
+                    Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ignored) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception ignored) {
             }
         }
     }

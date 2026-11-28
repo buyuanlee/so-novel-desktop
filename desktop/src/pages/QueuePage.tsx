@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import {
   Trash2,
   XCircle,
+  Pause,
+  Play,
+  RotateCcw,
   FolderOpen,
   ExternalLink,
   Terminal,
@@ -24,6 +27,7 @@ const STAGE_LABEL: Record<string, string> = {
   toc: '解析目录',
   downloading: '抓取章节',
   merging: '打包导出',
+  paused: '已暂停',
   done: '已完成',
   error: '失败',
   cancelled: '已取消',
@@ -55,6 +59,26 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
       loadLogs(selectedLogFile)
     }
   }, [showLogs, selectedLogFile])
+
+  const handlePause = async (taskId: string) => {
+    try {
+      await Api.pauseTask(taskId)
+      onRefreshTasks()
+      onToast('info', '已暂停任务，进度已保存')
+    } catch (e) {
+      onToast('error', (e as Error).message)
+    }
+  }
+
+  const handleResume = async (taskId: string) => {
+    try {
+      await Api.resumeTask(taskId)
+      onRefreshTasks()
+      onToast('info', '已从断点恢复下载')
+    } catch (e) {
+      onToast('error', (e as Error).message)
+    }
+  }
 
   const handleCancel = async (taskId: string) => {
     try {
@@ -145,9 +169,11 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
                             ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
                             : t.status === 'FAILED'
                               ? 'bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300'
-                              : t.status === 'CANCELLED'
-                                ? 'bg-stone-200 dark:bg-zinc-700 text-stone-600 dark:text-zinc-300'
-                                : 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'
+                              : t.status === 'PAUSED'
+                                ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                                : t.status === 'CANCELLED'
+                                  ? 'bg-stone-200 dark:bg-zinc-700 text-stone-600 dark:text-zinc-300'
+                                  : 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'
                         }`}
                       >
                         {STAGE_LABEL[t.stage] || t.status}
@@ -156,13 +182,53 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
 
                     <div className="flex items-center gap-2">
                       {isActive && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handlePause(t.taskId)}
+                            className="px-2.5 py-1 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs hover:bg-amber-50 dark:hover:bg-amber-950/50 flex items-center gap-1"
+                          >
+                            <Pause className="w-3.5 h-3.5" />
+                            暂停
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCancel(t.taskId)}
+                            className="px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 text-xs hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center gap-1"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            取消
+                          </button>
+                        </>
+                      )}
+                      {t.status === 'PAUSED' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleResume(t.taskId)}
+                            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs flex items-center gap-1"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            继续下载
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCancel(t.taskId)}
+                            className="px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 text-xs hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center gap-1"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            取消
+                          </button>
+                        </>
+                      )}
+                      {(t.status === 'FAILED' || t.status === 'CANCELLED') && (
                         <button
                           type="button"
-                          onClick={() => handleCancel(t.taskId)}
-                          className="px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 text-xs hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center gap-1"
+                          onClick={() => handleResume(t.taskId)}
+                          className="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/50 flex items-center gap-1"
                         >
-                          <XCircle className="w-3.5 h-3.5" />
-                          取消
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          重试下载
                         </button>
                       )}
                       {t.status === 'DONE' && t.outputPath && isTauriEnv() && (

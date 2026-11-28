@@ -85,7 +85,7 @@ export interface DownloadRequest {
   speedMode?: SpeedMode
 }
 
-export type TaskStatus = 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED'
+export type TaskStatus = 'QUEUED' | 'RUNNING' | 'PAUSED' | 'DONE' | 'FAILED' | 'CANCELLED'
 
 export interface TaskSnapshot {
   taskId: string

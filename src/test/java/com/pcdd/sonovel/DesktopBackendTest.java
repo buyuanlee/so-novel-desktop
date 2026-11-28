@@ -254,4 +254,132 @@ class DesktopBackendTest {
         }
     }
 
+    @Test
+    void testAtomicChapterWriteAndCacheResume(@TempDir Path tempDir) throws Exception {
+        File chapterFile = tempDir.resolve("1_第一章.html").toFile();
+        assertFalse(Crawler.isChapterCached(chapterFile));
+
+        // 0 字节残缺文件不被视为有效缓存
+        assertTrue(chapterFile.createNewFile());
+        assertFalse(Crawler.isChapterCached(chapterFile));
+
+        // 原子写入后应成为有效缓存，且不残留 .tmp 文件
+        long written = Crawler.writeChapterAtomic(chapterFile, "<html><body><p>测试正文</p></body></html>");
+        assertTrue(written > 0);
+        assertTrue(Crawler.isChapterCached(chapterFile));
+        File[] leftovers = tempDir.toFile().listFiles((d, name) -> name.endsWith(".tmp"));
+        assertNotNull(leftovers);
+        assertEquals(0, leftovers.length);
+    }
+
+    @Test
+    void testTaskQueuePersistencePauseCancelAndRestore(@TempDir Path tempDir) throws Exception {
+        Path tasksFile = tempDir.resolve("tasks.json");
+        String seedJson = """
+                {
+                  "savedAt": 1700000000000,
+                  "tasks": [
+                    {
+                      "snapshot": {
+                        "taskId": "done-1",
+                        "bookName": "已完结测试",
+                        "author": "作者甲",
+                        "format": "epub",
+                        "status": "DONE",
+                        "stage": "done",
+                        "index": 100,
+                        "total": 100
+                      },
+                      "request": {
+                        "url": "https://example.com/book/1",
+                        "sourceId": 999999,
+                        "bookName": "已完结测试",
+                        "author": "作者甲",
+                        "format": "epub"
+                      }
+                    },
+                    {
+                      "snapshot": {
+                        "taskId": "paused-1",
+                        "bookName": "断点续传测试",
+                        "author": "作者乙",
+                        "format": "epub",
+                        "status": "PAUSED",
+                        "stage": "paused",
+                        "index": 42,
+                        "total": 100
+                      },
+                      "request": {
+                        "url": "https://example.com/book/2",
+                        "sourceId": 999999,
+                        "bookName": "断点续传测试",
+                        "author": "作者乙",
+                        "format": "epub"
+                      }
+                    },
+                    {
+                      "snapshot": {
+                        "taskId": "running-1",
+                        "bookName": "重启续传测试",
+                        "author": "作者丙",
+                        "format": "txt",
+                        "status": "RUNNING",
+                        "stage": "downloading",
+                        "index": 15,
+                        "total": 100
+                      },
+                      "request": {
+                        "url": "https://example.com/book/3",
+                        "sourceId": 999999,
+                        "bookName": "重启续传测试",
+                        "author": "作者丙",
+                        "format": "txt"
+                      }
+                    }
+                  ]
+                }
+                """;
+        java.nio.file.Files.writeString(tasksFile, seedJson, StandardCharsets.UTF_8);
+
+        DownloadTaskManager manager = DownloadTaskManager.getInstance();
+        try {
+            manager.reconfigurePersistenceForTest(tasksFile, true);
+            List<TaskSnapshot> loaded = manager.listTasks();
+            assertEquals(3, loaded.size());
+
+            TaskSnapshot pausedSnap = loaded.stream().filter(t -> "paused-1".equals(t.getTaskId())).findFirst().orElse(null);
+            assertNotNull(pausedSnap);
+            assertEquals("PAUSED", pausedSnap.getStatus());
+            assertEquals(42, pausedSnap.getIndex());
+
+            TaskSnapshot doneSnap = loaded.stream().filter(t -> "done-1".equals(t.getTaskId())).findFirst().orElse(null);
+            assertNotNull(doneSnap);
+            assertEquals("DONE", doneSnap.getStatus());
+
+            // 中断中的任务重启后仍保留在队列并被重新调度（不会像旧版一样丢失）
+            assertTrue(loaded.stream().anyMatch(t -> "running-1".equals(t.getTaskId())));
+
+            // 取消已暂停任务应立即持久化为 CANCELLED
+            TaskSnapshot cancelled = manager.cancel("paused-1");
+            assertEquals("CANCELLED", cancelled.getStatus());
+            assertEquals("cancelled", cancelled.getStage());
+
+            String persistedRaw = java.nio.file.Files.readString(tasksFile, StandardCharsets.UTF_8);
+            assertTrue(persistedRaw.contains("CANCELLED"));
+            assertTrue(persistedRaw.contains("已完结测试"));
+
+            // 重新加载磁盘上的 tasks.json 应仍保留完整历史状态
+            manager.reconfigurePersistenceForTest(tasksFile, true);
+            List<TaskSnapshot> reloaded = manager.listTasks();
+            TaskSnapshot reloadedPaused = reloaded.stream().filter(t -> "paused-1".equals(t.getTaskId())).findFirst().orElse(null);
+            TaskSnapshot reloadedDone = reloaded.stream().filter(t -> "done-1".equals(t.getTaskId())).findFirst().orElse(null);
+            assertNotNull(reloadedPaused);
+            assertNotNull(reloadedDone);
+            assertEquals("CANCELLED", reloadedPaused.getStatus());
+            assertEquals("DONE", reloadedDone.getStatus());
+        } finally {
+            manager.reconfigurePersistenceForTest(tempDir.resolve("empty.json"), false);
+        }
+    }
+
 }

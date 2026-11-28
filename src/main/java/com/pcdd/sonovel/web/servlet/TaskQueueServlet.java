@@ -47,14 +47,20 @@ public class TaskQueueServlet extends HttpServlet {
                 return;
             }
 
+            if (uri.endsWith("/pause")) {
+                String taskId = extractTaskId(req);
+                RespUtils.writeJson(resp, DownloadTaskManager.getInstance().pause(taskId));
+                return;
+            }
+
+            if (uri.endsWith("/resume")) {
+                String taskId = extractTaskId(req);
+                RespUtils.writeJson(resp, DownloadTaskManager.getInstance().resume(taskId));
+                return;
+            }
+
             if (uri.endsWith("/cancel")) {
-                String taskId = req.getParameter("taskId");
-                if (StrUtil.isBlank(taskId)) {
-                    String body = IoUtil.read(req.getInputStream(), StandardCharsets.UTF_8);
-                    if (JSONUtil.isTypeJSONObject(body)) {
-                        taskId = JSONUtil.parseObj(body).getStr("taskId");
-                    }
-                }
+                String taskId = extractTaskId(req);
                 RespUtils.writeJson(resp, DownloadTaskManager.getInstance().cancel(taskId));
                 return;
             }
@@ -71,6 +77,17 @@ public class TaskQueueServlet extends HttpServlet {
         } catch (Exception e) {
             RespUtils.writeError(resp, 500, e.getMessage());
         }
+    }
+
+    private String extractTaskId(HttpServletRequest req) throws java.io.IOException {
+        String taskId = req.getParameter("taskId");
+        if (StrUtil.isBlank(taskId)) {
+            String body = IoUtil.read(req.getInputStream(), StandardCharsets.UTF_8);
+            if (JSONUtil.isTypeJSONObject(body)) {
+                taskId = JSONUtil.parseObj(body).getStr("taskId");
+            }
+        }
+        return taskId;
     }
 
 }

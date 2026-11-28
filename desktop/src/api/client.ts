@@ -94,6 +94,14 @@ export const Api = {
     }),
 
   getTasks: () => requestJson<TaskSnapshot[]>('/api/tasks'),
+  pauseTask: (taskId: string) =>
+    requestJson<TaskSnapshot>(`/api/tasks/pause?taskId=${encodeURIComponent(taskId)}`, {
+      method: 'POST',
+    }),
+  resumeTask: (taskId: string) =>
+    requestJson<TaskSnapshot>(`/api/tasks/resume?taskId=${encodeURIComponent(taskId)}`, {
+      method: 'POST',
+    }),
   cancelTask: (taskId: string) =>
     requestJson<TaskSnapshot>(`/api/tasks/cancel?taskId=${encodeURIComponent(taskId)}`, {
       method: 'POST',
