@@ -347,7 +347,7 @@ public final class DownloadTaskManager {
         try {
             AppConfig cfg = buildTaskConfig(holder.request, snap);
             Crawler crawler = new Crawler(cfg);
-            Crawler.CrawlOutcome outcome = crawler.crawlWithProgress(snap.getUrl(), holder.cancelled,
+            Crawler.CrawlOutcome outcome = crawler.crawlWithProgress(snap.getUrl(), snap.getTaskId(), holder.cancelled,
                     (stage, index, total, downloadedBytes, effectiveConcurrency, message) -> {
                         synchronized (snap) {
                             long now = System.currentTimeMillis();

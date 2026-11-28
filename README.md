@@ -18,6 +18,9 @@
 **So Novel** 是一款通用的网页内容处理与导出工具，它致力于帮助用户高效地从网页中提取结构化信息，并将其灵活导出为
 EPUB、TXT、PDF 等多种标准电子文档格式。适用于学习采集、格式转换、电子书制作等场景。
 
+> [!TIP]
+> 本仓库基于 [`freeok/so-novel`](https://github.com/freeok/so-novel) 扩展了 **macOS 可视化桌面端（Tauri v2 + React + Java 21）**，支持聚合/单源搜书、批量匹配、多书并行队列、书源测速与可视化配置，详情见 [desktop/README.md](desktop/README.md)。
+
 ## 预览
 
 <details>
@@ -219,22 +222,7 @@ https://github.com/freeok/so-novel/issues?q=label%3A%22usage%20question%22
 
 https://github.com/freeok/so-novel/discussions?discussions_q=
 
-## 支持 & 赞助
-
-如果觉得有所帮助，欢迎扫码赞助☕、点击项目主页顶部的⭐Star 按钮支持！
-
-🚀这将是我们持续更新的动力源泉！同时，你也能第一时间获取到最新的更新动态。💡❤️
-
-| 支付宝赞助                                                           | 微信赞助                                                           |
-|-----------------------------------------------------------------|----------------------------------------------------------------|
-| <img src="assets/donation-alipay.png" alt="支付宝收款码" width="197"> | <img src="assets/donation-wechat.jpg" alt="微信赞赏码" width="197"> |
-
-[项目赞助者列表](./SPONSORS.md)
-
 ## 免责声明
 
 在使用本工具前，请务必仔细阅读我们的[法律免责声明](bundle/DISCLAIMER.md)。使用本工具即表示您已阅读、理解并同意遵守所有条款。
 
-## Star History
-
-[![Star History Chart](https://api.star-history.com/chart?repos=freeok/so-novel&type=date&legend=top-left&sealed_token=5phfE_GEDrDmXeO6LQ3d-73K_Z4w75PKWLzMkb1UqUVwFszcO9t76DKuf9l4wYgZ-ik27ocHo67YGTpn8oCGHq0_Iy_3FKy-mi8H8BY6S3x0j5HYYO9__A)](https://www.star-history.com/?repos=freeok%2Fso-novel&type=date&legend=top-left)

@@ -37,16 +37,20 @@ public class CrawlerPostHandler {
         }
         Console.log(s.append("..."));
 
-        // 等待文件系统更新索引
+        // 等待文件系统更新索引，并安全校验目录是否存在
         int attempts = 10;
-        while (FileUtil.isDirEmpty(saveDir) && attempts > 0) {
+        while ((!saveDir.exists() || FileUtil.isDirEmpty(saveDir)) && attempts > 0) {
             Thread.sleep(100);
             attempts--;
         }
 
+        if (!saveDir.exists() || FileUtil.isDirEmpty(saveDir)) {
+            throw new IllegalStateException("临时章节目录不存在或有效章节数为 0: " + saveDir.getName());
+        }
+
         PostHandlerFactory.getHandler(extName, config).handle(book, saveDir);
 
-        if (EXTENSIONS.contains(extName.toLowerCase()) && config.getPreserveChapterCache() == 0) {
+        if (EXTENSIONS.contains(extName.toLowerCase()) && config.getPreserveChapterCache() == 0 && saveDir.exists()) {
             FileUtil.del(saveDir);
         }
     }

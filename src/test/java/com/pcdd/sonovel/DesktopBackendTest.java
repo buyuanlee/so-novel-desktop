@@ -5,9 +5,12 @@ import com.pcdd.sonovel.context.HttpClientContext;
 import com.pcdd.sonovel.context.OkHttpClientFactory;
 import com.pcdd.sonovel.core.AppConfigLoader;
 import com.pcdd.sonovel.core.ChapterRenderer;
+import com.pcdd.sonovel.core.Crawler;
 import com.pcdd.sonovel.core.Source;
+import com.pcdd.sonovel.handler.CrawlerPostHandler;
 import com.pcdd.sonovel.model.AppConfig;
 import com.pcdd.sonovel.model.Chapter;
+import com.pcdd.sonovel.model.Rule.Book;
 import com.pcdd.sonovel.model.SourceInfo;
 import com.pcdd.sonovel.utils.CrawlUtils;
 import com.pcdd.sonovel.utils.LogUtils;
@@ -177,6 +180,31 @@ class DesktopBackendTest {
         assertEquals(10.0, snap.getChaptersPerSecond());
         assertEquals(90L, snap.getEtaSeconds());
         assertEquals(4_200_000L, snap.getEstimatedTotalBytes());
+    }
+
+    @Test
+    void testTaskCacheIsolationAndMissingDirGuard(@TempDir Path tempDir) {
+        String dir1 = Crawler.resolveBookCacheDirName("凡人修仙传", "忘语", "epub", "aaaaaa111111", 0);
+        String dir2 = Crawler.resolveBookCacheDirName("凡人修仙传", "忘语", "epub", "bbbbbb222222", 0);
+        assertNotEquals(dir1, dir2);
+        assertTrue(dir1.startsWith("."));
+        assertTrue(dir2.startsWith("."));
+
+        String htmlDir = Crawler.resolveBookCacheDirName("凡人修仙传", "忘语", "html", "cccccc333333", 0);
+        assertTrue(htmlDir.contains("cccccc"));
+
+        Book mockBook = new Book();
+        mockBook.setBookName("凡人修仙传");
+        mockBook.setAuthor("忘语");
+        com.pcdd.sonovel.context.BookContext.set(mockBook);
+        try {
+            AppConfig cfg = cn.hutool.core.bean.BeanUtil.copyProperties(AppConfigLoader.APP_CONFIG, AppConfig.class);
+            cfg.setExtName("epub");
+            File missingDir = tempDir.resolve("nonexistent-dir").toFile();
+            assertThrows(IllegalStateException.class, () -> new CrawlerPostHandler(cfg).handle(missingDir));
+        } finally {
+            com.pcdd.sonovel.context.BookContext.clear();
+        }
     }
 
 }

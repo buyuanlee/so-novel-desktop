@@ -67,7 +67,7 @@ export function SearchPage({
 
   const [speedMode, setSpeedMode] = useState<SpeedMode>(() => {
     const saved = localStorage.getItem(SPEED_MODE_KEY)
-    return saved === 'balanced' || saved === 'turbo' ? saved : 'rule'
+    return saved === 'rule' || saved === 'balanced' || saved === 'turbo' ? saved : 'balanced'
   })
 
   const [history, setHistory] = useState<SearchHistoryEntry[]>(() => {
@@ -293,18 +293,31 @@ export function SearchPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs text-stone-500 dark:text-zinc-400">
-            <div className="flex items-center gap-1.5">
-              <Zap className="w-3.5 h-3.5 text-amber-500" />
-              <span>下载速率</span>
-              <select
-                value={speedMode}
-                onChange={(e) => handleSpeedModeChange(e.target.value as SpeedMode)}
-                className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-              >
-                <option value="rule">规则默认（稳妥）</option>
-                <option value="balanced">均衡加速（12线程）</option>
-                <option value="turbo">极速模式（32线程）</option>
-              </select>
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-stone-100 dark:bg-zinc-800 border border-stone-200/70 dark:border-zinc-700/70">
+              <span className="px-2 flex items-center gap-1 text-stone-500 dark:text-zinc-400">
+                <Zap className="w-3.5 h-3.5 text-amber-500" />
+                速率
+              </span>
+              {(
+                [
+                  ['rule', '规则默认'],
+                  ['balanced', '均衡 12线程'],
+                  ['turbo', '极速 32线程'],
+                ] as const
+              ).map(([modeKey, label]) => (
+                <button
+                  key={modeKey}
+                  type="button"
+                  onClick={() => handleSpeedModeChange(modeKey)}
+                  className={`px-2 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    speedMode === modeKey
+                      ? 'bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                      : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
             <div className="flex items-center gap-1.5">

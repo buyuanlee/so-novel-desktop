@@ -28,7 +28,9 @@ import me.tongfei.progressbar.ProgressBar;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -66,6 +68,7 @@ public class Crawler {
     private final AppConfig config;
     private int digitCount;
     private String bookDir;
+    private String baseBookDir;
 
     public Crawler(AppConfig config) {
         this.config = config;
@@ -84,6 +87,10 @@ public class Crawler {
     }
 
     public CrawlOutcome crawlWithProgress(String bookUrl, AtomicBoolean cancelled, ProgressListener listener) {
+        return crawlWithProgress(bookUrl, null, cancelled, listener);
+    }
+
+    public CrawlOutcome crawlWithProgress(String bookUrl, String taskId, AtomicBoolean cancelled, ProgressListener listener) {
         if (cancelled != null && cancelled.get()) {
             throw new CancellationException("任务已取消");
         }
@@ -96,7 +103,7 @@ public class Crawler {
         if (cancelled != null && cancelled.get()) {
             throw new CancellationException("任务已取消");
         }
-        return crawlInternal(bookUrl, toc, cancelled, listener);
+        return crawlInternal(bookUrl, toc, taskId, cancelled, listener);
     }
 
     /**
@@ -108,19 +115,38 @@ public class Crawler {
      */
     @SneakyThrows
     public double crawl(String bookUrl, List<Chapter> toc) {
-        return crawlInternal(bookUrl, toc, null, null).getTotalTimeSeconds();
+        return crawlInternal(bookUrl, toc, null, null, null).getTotalTimeSeconds();
+    }
+
+    public static String resolveBookCacheDirName(String bookName, String author, String extName, String taskId, int preserveChapterCache) {
+        String base = FileUtils.sanitizeFileName(
+                "%s (%s) %s".formatted(bookName, author, extName.toUpperCase()));
+        if (StrUtil.isBlank(taskId)) {
+            return base;
+        }
+        String suffix = taskId.length() > 6 ? taskId.substring(0, 6) : taskId;
+        if (preserveChapterCache == 1 || "html".equalsIgnoreCase(extName)) {
+            return base + " [" + suffix + "]";
+        }
+        return "." + base + "." + suffix;
     }
 
     @SneakyThrows
-    private CrawlOutcome crawlInternal(String bookUrl, List<Chapter> toc, AtomicBoolean cancelled, ProgressListener listener) {
+    private CrawlOutcome crawlInternal(String bookUrl, List<Chapter> toc, String taskId, AtomicBoolean cancelled, ProgressListener listener) {
         digitCount = String.valueOf(toc.size()).length();
         Book book = new BookParser(config).parse(bookUrl);
         BookContext.set(book);
 
         try {
-            // 下载临时目录名格式：书名 (作者) EXT
-            bookDir = FileUtils.sanitizeFileName(
+            baseBookDir = FileUtils.sanitizeFileName(
                     "%s (%s) %s".formatted(book.getBookName(), book.getAuthor(), config.getExtName().toUpperCase()));
+            bookDir = resolveBookCacheDirName(
+                    book.getBookName(),
+                    book.getAuthor(),
+                    config.getExtName(),
+                    taskId,
+                    config.getPreserveChapterCache() != null ? config.getPreserveChapterCache() : 0
+            );
             File dir = FileUtil.mkdir(new File(config.getDownloadPath() + File.separator + bookDir));
             if (!dir.exists()) {
                 String msg = """
@@ -182,7 +208,7 @@ public class Crawler {
                         return;
                     }
                     try {
-                        long written = createChapterFile(chapterParser.parse(item));
+                        long written = createChapterFile(chapterParser.parse(item), dir);
                         if (written > 0) {
                             downloadedBytes.addAndGet(written);
                         }
@@ -217,12 +243,15 @@ public class Crawler {
             }
 
             if (cancelled != null && cancelled.get()) {
-                if (config.getPreserveChapterCache() == 0) {
+                if (config.getPreserveChapterCache() == 0 && dir.exists()) {
                     FileUtil.del(dir);
                 }
                 throw new CancellationException("任务已取消");
             }
             if (fatalError.get() != null) {
+                if (config.getPreserveChapterCache() == 0 && dir.exists()) {
+                    FileUtil.del(dir);
+                }
                 throw fatalError.get();
             }
 
@@ -261,7 +290,13 @@ public class Crawler {
     private String resolveOutputFileName(Book book, File dir) {
         String ext = config.getExtName().toLowerCase();
         if ("html".equals(ext)) {
-            return dir.getName() + ".zip";
+            File producedZip = new File(config.getDownloadPath(), dir.getName() + ".zip");
+            File cleanZip = new File(config.getDownloadPath(), baseBookDir + ".zip");
+            if (producedZip.exists() && !producedZip.equals(cleanZip)) {
+                FileUtil.move(producedZip, cleanZip, true);
+                return cleanZip.getName();
+            }
+            return producedZip.getName();
         }
         return "%s(%s).%s".formatted(book.getBookName(), book.getAuthor(), ext);
     }
@@ -273,18 +308,23 @@ public class Crawler {
     }
 
     /**
-     * 保存章节并返回写入字节数
+     * 保存章节并返回写入字节数；若写盘异常则快速失败避免假进度
      */
-    private long createChapterFile(Chapter chapter) {
+    private long createChapterFile(Chapter chapter, File dir) {
         if (chapter == null || chapter.getContent() == null) return 0L;
 
         byte[] bytes = chapter.getContent().getBytes(StandardCharsets.UTF_8);
-        try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(generateChapterPath(chapter)))) {
-            fos.write(bytes);
-            return bytes.length;
-        } catch (Exception e) {
-            Console.error(e);
-            return 0L;
+        String targetPath = generateChapterPath(chapter);
+        try {
+            if (!dir.exists()) {
+                FileUtil.mkdir(dir);
+            }
+            try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(targetPath))) {
+                fos.write(bytes);
+                return bytes.length;
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("写入章节文件失败: " + targetPath, e);
         }
     }
 
