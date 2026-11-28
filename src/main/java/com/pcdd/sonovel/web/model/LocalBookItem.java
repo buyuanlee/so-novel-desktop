@@ -12,6 +12,8 @@ import java.io.Serializable;
 public class LocalBookItem implements Serializable {
 
     private String name;
+    private String path;
+    private String ext;
     private Long size;
     private Long timestamp;
 

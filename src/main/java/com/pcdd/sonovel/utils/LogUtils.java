@@ -7,11 +7,17 @@ import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.lang.Console;
 import cn.hutool.core.util.StrUtil;
 import com.pcdd.sonovel.context.BookContext;
+import com.pcdd.sonovel.core.AppConfigLoader;
 import com.pcdd.sonovel.model.LogLevel;
 import com.pcdd.sonovel.model.Rule.Book;
 import lombok.experimental.UtilityClass;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 
 /**
  * 注意，成员方法必须在 BookContext.set() 后调用
@@ -22,21 +28,62 @@ public class LogUtils {
     private final Cache<String, File> CACHE_FILE;
 
     static {
-        CACHE_FILE = CacheUtil.newFIFOCache(1);
+        CACHE_FILE = CacheUtil.newFIFOCache(8);
     }
 
     public File getLogFile() {
         Book book = BookContext.get();
+        File logsDir = AppConfigLoader.resolveLogsDir();
+        if (book == null) {
+            return FileUtil.touch(new File(logsDir, "sonovel-" + DateUtil.today() + ".log"));
+        }
         String key = StrUtil.format("{} {}", book.getBookName(), book.getAuthor());
-        if (CACHE_FILE.get(key) != null) {
-            return CACHE_FILE.get(key);
+        File cached = CACHE_FILE.get(key);
+        if (cached != null) {
+            return cached;
         }
 
         String fileName = StrUtil.format("{} ({}) 章节下载 {}.log", book.getBookName(), book.getAuthor(), DateUtil.today());
-        File logFile = FileUtil.touch("logs", fileName);
+        File logFile = FileUtil.touch(new File(logsDir, fileName));
         CACHE_FILE.put(key, logFile);
 
         return logFile;
+    }
+
+    public List<String> listRecentLogFileNames() {
+        File logsDir = AppConfigLoader.resolveLogsDir();
+        File[] files = logsDir.listFiles(f -> f.isFile() && f.getName().endsWith(".log"));
+        if (files == null || files.length == 0) {
+            return Collections.emptyList();
+        }
+        return Arrays.stream(files)
+                .sorted(Comparator.comparingLong(File::lastModified).reversed())
+                .map(File::getName)
+                .toList();
+    }
+
+    public List<String> readLatestLogLines(String fileName, int maxLines) {
+        File logsDir = AppConfigLoader.resolveLogsDir();
+        File target = null;
+        if (StrUtil.isNotBlank(fileName)) {
+            File candidate = new File(logsDir, new File(fileName).getName());
+            if (candidate.exists() && candidate.isFile()) {
+                target = candidate;
+            }
+        }
+        if (target == null) {
+            List<String> names = listRecentLogFileNames();
+            if (names.isEmpty()) {
+                return Collections.emptyList();
+            }
+            target = new File(logsDir, names.getFirst());
+        }
+        List<String> all = FileUtil.readLines(target, StandardCharsets.UTF_8);
+        int limit = Math.max(1, Math.min(maxLines, 1000));
+        if (all.size() <= limit) {
+            return all;
+        }
+        return all.subList(all.size() - limit, all.size());
     }
 
     private void write(LogLevel level, String template, Object... args) {

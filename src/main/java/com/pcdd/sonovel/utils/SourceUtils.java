@@ -9,12 +9,14 @@ import cn.hutool.core.util.CharsetUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.Header;
 import cn.hutool.json.JSONUtil;
-import com.pcdd.sonovel.core.AppConfigLoader;
 import com.pcdd.sonovel.context.OkHttpClientFactory;
+import com.pcdd.sonovel.core.AppConfigLoader;
 import com.pcdd.sonovel.core.Source;
 import com.pcdd.sonovel.model.AppConfig;
 import com.pcdd.sonovel.model.Rule;
 import com.pcdd.sonovel.model.SourceInfo;
+import lombok.Builder;
+import lombok.Data;
 import lombok.SneakyThrows;
 import lombok.experimental.UtilityClass;
 import okhttp3.Call;
@@ -26,6 +28,7 @@ import java.io.File;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.*;
 import java.util.stream.IntStream;
@@ -49,11 +52,55 @@ public class SourceUtils {
     public final String META_LAST_UPDATE_TIME = "meta[property=\"og:novel:update_time\"]";
     public final String META_STATUS = "meta[property=\"og:novel:status\"]";
 
-    private final String RULES_DIR_DEV = "bundle/rules/";
-    private final String RULES_DIR_PROD = "rules/";
     private final AppConfig APP_CONFIG = AppConfigLoader.APP_CONFIG;
-    private List<Rule> cachedAllRules;
-    private List<Rule> cachedActivatedRules;
+    private volatile List<Rule> cachedAllRules;
+    private volatile List<Rule> cachedActivatedRules;
+
+    @Data
+    @Builder
+    public static class RuleFileInfo {
+        private String fileName;
+        private int count;
+        private boolean active;
+    }
+
+    /**
+     * 清空书源规则缓存（切换 active-rules 或编辑规则后调用）
+     */
+    public synchronized void reloadRules() {
+        cachedAllRules = null;
+        cachedActivatedRules = null;
+    }
+
+    /**
+     * 列出规则目录下的全部 JSON 规则文件
+     */
+    public List<RuleFileInfo> listRuleFiles() {
+        File dir = new File(AppConfigLoader.resolveRulesDir());
+        if (!dir.exists() || !dir.isDirectory()) {
+            return List.of();
+        }
+        File[] files = dir.listFiles(f -> f.isFile() && f.getName().endsWith(".json"));
+        if (files == null) {
+            return List.of();
+        }
+        String activeName = new File(APP_CONFIG.getActiveRules()).getName();
+        List<RuleFileInfo> result = new ArrayList<>();
+        for (File f : files) {
+            int count = 0;
+            try {
+                count = JSONUtil.readJSONArray(f, CharsetUtil.CHARSET_UTF_8).size();
+            } catch (Exception ignored) {
+            }
+            result.add(RuleFileInfo.builder()
+                    .fileName(f.getName())
+                    .count(count)
+                    .active(f.getName().equals(activeName) || f.getAbsolutePath().equals(APP_CONFIG.getActiveRules()))
+                    .build());
+        }
+        result.sort(Comparator.comparing(RuleFileInfo::getFileName));
+        return result;
+    }
 
     /**
      * 根据书籍详情页 url 从当前激活书源匹配规则
@@ -127,7 +174,7 @@ public class SourceUtils {
     /**
      * 获取当前激活的规则（带缓存）
      */
-    public List<Rule> getActivatedRules() {
+    public synchronized List<Rule> getActivatedRules() {
         if (cachedActivatedRules != null) {
             return cachedActivatedRules;
         }
@@ -138,11 +185,11 @@ public class SourceUtils {
     /**
      * 获取 rules 目录下全部规则（带缓存）
      */
-    public List<Rule> getAllRules() {
+    public synchronized List<Rule> getAllRules() {
         if (cachedAllRules != null) {
             return cachedAllRules;
         }
-        cachedAllRules = loadRulesFromPath(EnvUtils.isDev() ? RULES_DIR_DEV : RULES_DIR_PROD);
+        cachedAllRules = loadRulesFromPath(AppConfigLoader.resolveRulesDir());
         return cachedAllRules;
     }
 
@@ -154,7 +201,7 @@ public class SourceUtils {
         if (path.isAbsolute()) {
             return path.toString();
         }
-        return (EnvUtils.isDev() ? RULES_DIR_DEV : RULES_DIR_PROD) + APP_CONFIG.getActiveRules();
+        return AppConfigLoader.resolveRulesDir() + APP_CONFIG.getActiveRules();
     }
 
     /**
@@ -186,8 +233,7 @@ public class SourceUtils {
         return getActivatedRules().stream()
                 .filter(r -> !r.isDisabled() && r.getSearch() != null && !r.getSearch().isDisabled())
                 .map(r -> {
-                    // 此处切勿改为 AppConfigLoader.APP_CONFIG
-                    AppConfig cfg = AppConfigLoader.loadConfig();
+                    AppConfig cfg = BeanUtil.copyProperties(APP_CONFIG, AppConfig.class);
                     cfg.setSourceId(r.getId());
                     return new Source(cfg);
                 })
@@ -207,6 +253,9 @@ public class SourceUtils {
                         .id(r.getId())
                         .name(r.getName())
                         .url(r.getUrl())
+                        .comment(r.getComment())
+                        .needProxy(r.isNeedProxy())
+                        .disabled(r.isDisabled())
                         .build();
                 try {
                     Call call = client.newCall(new Request.Builder()

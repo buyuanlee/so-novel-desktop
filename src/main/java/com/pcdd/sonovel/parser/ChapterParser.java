@@ -53,6 +53,9 @@ public class ChapterParser extends Source {
             // 中断下载，不重试
             if (config.getEnableRetry() == 0) {
                 Console.error(e, "【{}】章节下载出错。因未启用重试，故中断下载", chapter.getTitle());
+                if (config.getWebEnabled() == 1) {
+                    throw new IllegalStateException("章节下载出错（未启用重试）: " + chapter.getTitle(), e);
+                }
                 System.exit(1);
             }
             Chapter retryChapter = retry(chapter, e);

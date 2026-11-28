@@ -65,9 +65,13 @@ public class Main {
         AppConfig cfg = AppConfigLoader.APP_CONFIG;
         HttpClientContext.set(OkHttpClientFactory.create(cfg));
 
-        new Thread(ClientReportRepository::report).start();
-        if (cfg.getAutoUpdate() == 1) {
-            new CheckUpdateAction(5000).execute();
+        startParentWatchdogIfNeeded();
+
+        if (!"1".equals(System.getProperty("desktop.mode"))) {
+            new Thread(ClientReportRepository::report).start();
+            if (cfg.getAutoUpdate() == 1) {
+                new CheckUpdateAction(5000).execute();
+            }
         }
 
         String mode = System.getProperty("mode", "tui");
@@ -85,6 +89,28 @@ public class Main {
         }
 
         HttpClientContext.clear();
+    }
+
+    private static void startParentWatchdogIfNeeded() {
+        long parentPid = Long.getLong("desktop.pid", -1L);
+        if (parentPid <= 0) {
+            return;
+        }
+        Thread watchdog = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(3000);
+                    boolean alive = ProcessHandle.of(parentPid).map(ProcessHandle::isAlive).orElse(false);
+                    if (!alive) {
+                        System.exit(0);
+                    }
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+            }
+        }, "desktop-parent-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
     }
 
 }

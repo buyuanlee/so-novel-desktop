@@ -15,5 +15,13 @@ downloads/
 dist/
 logs/
 bundle/jre*.zip
+bundle/jre*.tar.gz
 
 config-dev.ini
+
+# Desktop GUI (Tauri + Vite)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/resources/
