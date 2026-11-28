@@ -20,6 +20,9 @@ JRE_URL="https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21
 
 echo "1) 编译打包 Java 后端内核..."
 cd "$PROJECT_ROOT"
+if [ -d "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]; then
+  export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
+fi
 mvn clean package -P"macos-${ARCH}" -Dmaven.test.skip=true
 
 echo "2) 准备 Tauri 资源目录..."
@@ -35,9 +38,10 @@ if [ ! -f "$PROJECT_ROOT/bundle/$JRE_FILE" ]; then
   curl --retry 3 -C - -L -o "$PROJECT_ROOT/bundle/$JRE_FILE" "$JRE_URL"
 fi
 
-rm -rf "$RES_DIR/runtime" "$RES_DIR/$JRE_DIR"
+rm -rf "$RES_DIR/runtime" "$RES_DIR/$JRE_DIR" "$PROJECT_ROOT/desktop/src-tauri/target/release/resources"
 tar -xzf "$PROJECT_ROOT/bundle/$JRE_FILE" -C "$RES_DIR"
 mv "$RES_DIR/$JRE_DIR" "$RES_DIR/runtime"
+chmod -R u+w "$RES_DIR"
 
 echo "3) 构建前端并打包 macOS .app / .dmg..."
 cd "$PROJECT_ROOT/desktop"

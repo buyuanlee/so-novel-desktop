@@ -131,6 +131,8 @@ public class AppConfigLoader {
         cfg.setMaxRetries(setting.getInt("max-retries", SELECTION_CRAWL, 5));
         cfg.setRetryMinInterval(setting.getInt("retry-min-interval", SELECTION_CRAWL, 2000));
         cfg.setRetryMaxInterval(setting.getInt("retry-max-interval", SELECTION_CRAWL, 4000));
+        cfg.setOverrideRuleCrawl(setting.getInt("override-rule-crawl", SELECTION_CRAWL, 0));
+        cfg.setMaxConcurrentBooks(setting.getInt("max-concurrent-books", SELECTION_CRAWL, 2));
 
         // [web]
         String mode = System.getProperty("mode", "tui");
@@ -250,6 +252,16 @@ public class AppConfigLoader {
             }
             next.setRetryMaxInterval(incoming.getRetryMaxInterval());
         }
+        if (incoming.getOverrideRuleCrawl() != null) {
+            next.setOverrideRuleCrawl(incoming.getOverrideRuleCrawl() == 1 ? 1 : 0);
+        }
+        if (incoming.getMaxConcurrentBooks() != null) {
+            int maxBooks = incoming.getMaxConcurrentBooks();
+            if (maxBooks < 1 || maxBooks > 4) {
+                throw new IllegalArgumentException("同时下载书籍数须在 1~4 之间");
+            }
+            next.setMaxConcurrentBooks(maxBooks);
+        }
 
         if (incoming.getQidianCookie() != null) {
             next.setQidianCookie(incoming.getQidianCookie().trim());
@@ -297,6 +309,8 @@ public class AppConfigLoader {
         setting.setByGroup("max-retries", SELECTION_CRAWL, String.valueOf(next.getMaxRetries()));
         setting.setByGroup("retry-min-interval", SELECTION_CRAWL, String.valueOf(next.getRetryMinInterval()));
         setting.setByGroup("retry-max-interval", SELECTION_CRAWL, String.valueOf(next.getRetryMaxInterval()));
+        setting.setByGroup("override-rule-crawl", SELECTION_CRAWL, String.valueOf(next.getOverrideRuleCrawl()));
+        setting.setByGroup("max-concurrent-books", SELECTION_CRAWL, String.valueOf(next.getMaxConcurrentBooks()));
 
         setting.setByGroup("qidian", SELECTION_COOKIE, StrUtil.nullToEmpty(next.getQidianCookie()));
 

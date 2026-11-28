@@ -7,28 +7,33 @@ import cn.hutool.extra.template.TemplateEngine;
 import cn.hutool.extra.template.TemplateUtil;
 import com.pcdd.sonovel.model.AppConfig;
 import com.pcdd.sonovel.model.Chapter;
-import lombok.AllArgsConstructor;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-
 /**
  * @author pcdd
  * Created at 2024/3/17
  */
-@AllArgsConstructor
 public class ChapterRenderer {
 
     private final AppConfig config;
+    private final ChapterFilter chapterFilter;
+    private final ChapterFormatter chapterFormatter;
     private static final Pattern P_TAG_PATTERN = Pattern.compile("<p>(.*?)</p>", Pattern.DOTALL);
     private static final TemplateEngine TEMPLATE_ENGINE = TemplateUtil.createEngine(new TemplateConfig("templates", TemplateConfig.ResourceMode.CLASSPATH));
 
+    public ChapterRenderer(AppConfig config) {
+        this.config = config;
+        this.chapterFilter = new ChapterFilter(config);
+        this.chapterFormatter = new ChapterFormatter(config);
+    }
+
     public Chapter process(Chapter chapter) {
-        Chapter filtered = new ChapterFilter(config).filter(chapter);
-        String content = new ChapterFormatter(config).format(filtered.getContent());
+        Chapter filtered = chapterFilter.filter(chapter);
+        String content = chapterFormatter.format(filtered.getContent());
 
         chapter.setTitle(filtered.getTitle());
         chapter.setContent(switch (config.getExtName()) {

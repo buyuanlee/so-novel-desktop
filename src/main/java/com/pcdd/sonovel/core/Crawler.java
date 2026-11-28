@@ -47,7 +47,7 @@ public class Crawler {
 
     @FunctionalInterface
     public interface ProgressListener {
-        void onProgress(String stage, long index, long total, String message);
+        void onProgress(String stage, long index, long total, long downloadedBytes, int effectiveConcurrency, String message);
     }
 
     @Data
@@ -57,6 +57,9 @@ public class Crawler {
         private String bookName;
         private String author;
         private String outputFile;
+        private long outputSizeBytes;
+        private long downloadedBytes;
+        private int effectiveConcurrency;
         private int chapterCount;
     }
 
@@ -84,7 +87,7 @@ public class Crawler {
         if (cancelled != null && cancelled.get()) {
             throw new CancellationException("任务已取消");
         }
-        emitProgress(listener, "toc", 0, 0, "正在解析目录与书籍信息...");
+        emitProgress(listener, "toc", 0, 0, 0, 0, "正在解析目录与书籍信息...");
         TocParser tocParser = new TocParser(config);
         List<Chapter> toc = tocParser.parseAll(bookUrl);
         if (CollUtil.isEmpty(toc)) {
@@ -132,24 +135,24 @@ public class Crawler {
                 return CrawlOutcome.builder().totalTimeSeconds(0).build();
             }
 
-            // 并发数最大值为 100
+            // 先初始化 ChapterParser，使 rule.crawl 生效与否反映到 config 中，再计算真实并发上限
+            ChapterParser chapterParser = new ChapterParser(config);
+
             if (config.getConcurrency() > 100) {
                 config.setConcurrency(100);
             }
 
-            // IO 密集型任务，不要和 CPU 核数绑定
             int maxConcurrent = config.getConcurrency() == -1
                     ? Math.min(50, toc.size())
-                    : Math.min(config.getConcurrency(), toc.size());
+                    : Math.min(Math.max(1, config.getConcurrency()), toc.size());
 
             LogUtils.infoConsole("开始下载:《{}》({}) 共计 {} 章 | 最大并发 {}",
                     book.getBookName(), book.getAuthor(), toc.size(), maxConcurrent);
-            emitProgress(listener, "downloading", 0, toc.size(),
+            emitProgress(listener, "downloading", 0, toc.size(), 0, maxConcurrent,
                     "开始下载《%s》(%s)，共 %d 章".formatted(book.getBookName(), book.getAuthor(), toc.size()));
 
             StopWatch stopWatch = new StopWatch();
             stopWatch.start();
-            ChapterParser chapterParser = new ChapterParser(config);
             ProgressBar progressBar = null;
 
             if (config.getEnableProgressbar() == 1 && listener == null) {
@@ -168,6 +171,7 @@ public class Crawler {
 
             ProgressBar finalProgressBar = progressBar;
             AtomicInteger completed = new AtomicInteger(0);
+            AtomicLong downloadedBytes = new AtomicLong(0);
             AtomicLong lastEmitAt = new AtomicLong(0);
             AtomicReference<Throwable> fatalError = new AtomicReference<>();
 
@@ -178,7 +182,10 @@ public class Crawler {
                         return;
                     }
                     try {
-                        createChapterFile(chapterParser.parse(item));
+                        long written = createChapterFile(chapterParser.parse(item));
+                        if (written > 0) {
+                            downloadedBytes.addAndGet(written);
+                        }
                     } catch (Throwable t) {
                         fatalError.compareAndSet(null, t);
                         return;
@@ -193,7 +200,7 @@ public class Crawler {
                         long now = System.currentTimeMillis();
                         long prev = lastEmitAt.get();
                         if (currentIndex == toc.size() || (now - prev >= 150 && lastEmitAt.compareAndSet(prev, now))) {
-                            emitProgress(listener, "downloading", currentIndex, toc.size(), null);
+                            emitProgress(listener, "downloading", currentIndex, toc.size(), downloadedBytes.get(), maxConcurrent, null);
                         }
                     } else if (config.getWebEnabled() == 1 && (currentIndex % 50 == 0 || currentIndex == toc.size())) {
                         DownloadProgressSseServlet.sendProgress(JSONUtil.toJsonStr(DownloadProgressInfo.builder()
@@ -223,7 +230,7 @@ public class Crawler {
             Console.log("<== 章节下载日志已保存至 {}，请检查是否有 [ERROR] 级别的日志。",
                     LogUtils.getLogFile().getAbsolutePath());
 
-            emitProgress(listener, "merging", toc.size(), toc.size(),
+            emitProgress(listener, "merging", toc.size(), toc.size(), downloadedBytes.get(), maxConcurrent,
                     "正在生成 %s 文件...".formatted(config.getExtName().toUpperCase()));
             new CrawlerPostHandler(config).handle(dir);
             stopWatch.stop();
@@ -232,13 +239,18 @@ public class Crawler {
             Console.log(render("<== 完成！总耗时 {} s\n", "green"), NumberUtil.round(totalTimeSeconds, 2));
 
             String outputFile = resolveOutputFileName(book, dir);
-            emitProgress(listener, "done", toc.size(), toc.size(), "导出完成: " + outputFile);
+            File outFileObj = new File(config.getDownloadPath(), outputFile);
+            long outputSizeBytes = outFileObj.exists() ? outFileObj.length() : 0L;
+            emitProgress(listener, "done", toc.size(), toc.size(), downloadedBytes.get(), maxConcurrent, "导出完成: " + outputFile);
 
             return CrawlOutcome.builder()
                     .totalTimeSeconds(totalTimeSeconds)
                     .bookName(book.getBookName())
                     .author(book.getAuthor())
                     .outputFile(outputFile)
+                    .outputSizeBytes(outputSizeBytes)
+                    .downloadedBytes(downloadedBytes.get())
+                    .effectiveConcurrency(maxConcurrent)
                     .chapterCount(toc.size())
                     .build();
         } finally {
@@ -254,22 +266,25 @@ public class Crawler {
         return "%s(%s).%s".formatted(book.getBookName(), book.getAuthor(), ext);
     }
 
-    private void emitProgress(ProgressListener listener, String stage, long index, long total, String message) {
+    private void emitProgress(ProgressListener listener, String stage, long index, long total, long downloadedBytes, int effectiveConcurrency, String message) {
         if (listener != null) {
-            listener.onProgress(stage, index, total, message);
+            listener.onProgress(stage, index, total, downloadedBytes, effectiveConcurrency, message);
         }
     }
 
     /**
-     * 保存章节
+     * 保存章节并返回写入字节数
      */
-    private void createChapterFile(Chapter chapter) {
-        if (chapter == null) return;
+    private long createChapterFile(Chapter chapter) {
+        if (chapter == null || chapter.getContent() == null) return 0L;
 
+        byte[] bytes = chapter.getContent().getBytes(StandardCharsets.UTF_8);
         try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(generateChapterPath(chapter)))) {
-            fos.write(chapter.getContent().getBytes(StandardCharsets.UTF_8));
+            fos.write(bytes);
+            return bytes.length;
         } catch (Exception e) {
             Console.error(e);
+            return 0L;
         }
     }
 

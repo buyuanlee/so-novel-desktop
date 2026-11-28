@@ -20,6 +20,8 @@ import org.jsoup.nodes.Document;
 import org.jsoup.select.Elements;
 
 import java.io.InputStream;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * @author pcdd
@@ -29,6 +31,8 @@ public class ChapterParser extends Source {
 
     private final OkHttpClient httpClient = HttpClientContext.get();
     private final ChapterRenderer chapterRenderer;
+    private final AtomicInteger consecutiveErrors = new AtomicInteger(0);
+    private final AtomicLong adaptiveCooldownUntil = new AtomicLong(0);
 
     public ChapterParser(AppConfig config) {
         super(config);
@@ -37,6 +41,7 @@ public class ChapterParser extends Source {
 
     public Chapter parse(Chapter chapter) {
         try {
+            waitAdaptiveCooldownIfNeeded();
             long interval = CrawlUtils.randomInterval(config);
             LogUtils.logByProgressbar(LogLevel.INFO, config.getEnableProgressbar(),
                     "正在下载:【{}】 间隔 {} ms",
@@ -44,12 +49,14 @@ public class ChapterParser extends Source {
                     interval);
 
             String content = fetchContent(chapter.getUrl(), interval);
+            consecutiveErrors.set(0);
             chapter.setContent(content);
 
             // 确保简繁互转最后调用
             return ChineseConverter.convert(chapterRenderer.process(chapter), this.rule.getLanguage(), config.getLanguage());
 
         } catch (Exception e) {
+            triggerAdaptiveCooldown();
             // 中断下载，不重试
             if (config.getEnableRetry() == 0) {
                 Console.error(e, "【{}】章节下载出错。因未启用重试，故中断下载", chapter.getTitle());
@@ -146,10 +153,28 @@ public class ChapterParser extends Source {
             if (isLastPage(candidateNext, nextEls, r)) break;
 
             nextUrl = candidateNext;
-            Thread.sleep(interval);
+            long pageDelay = Math.max(40, interval / 2);
+            Thread.sleep(pageDelay);
         }
 
         return contentBuilder.toString();
+    }
+
+    private void waitAdaptiveCooldownIfNeeded() throws InterruptedException {
+        long until = adaptiveCooldownUntil.get();
+        long remaining = until - System.currentTimeMillis();
+        if (remaining > 0) {
+            Thread.sleep(Math.min(remaining, 3000));
+        }
+    }
+
+    private void triggerAdaptiveCooldown() {
+        int errors = consecutiveErrors.incrementAndGet();
+        if (errors >= 2) {
+            long delay = Math.min(4000L, errors * 350L);
+            long nextUntil = System.currentTimeMillis() + delay;
+            adaptiveCooldownUntil.accumulateAndGet(nextUntil, Math::max);
+        }
     }
 
     private Document handleCloudflareBypass(Document doc, String url) {

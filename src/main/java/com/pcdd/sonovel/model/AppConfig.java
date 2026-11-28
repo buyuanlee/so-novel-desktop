@@ -38,6 +38,8 @@ public class AppConfig {
     private Integer maxRetries;
     private Integer retryMinInterval;
     private Integer retryMaxInterval;
+    private Integer overrideRuleCrawl;
+    private Integer maxConcurrentBooks;
 
     // [web]
     private Integer webEnabled;

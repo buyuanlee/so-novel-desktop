@@ -254,6 +254,7 @@ export default function App() {
             <SearchPage
               config={config}
               sources={sources}
+              localBooks={localBooks}
               onTaskQueued={() => {
                 refreshTasks()
                 setTab('queue')

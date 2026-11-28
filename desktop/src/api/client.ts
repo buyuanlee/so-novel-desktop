@@ -4,6 +4,7 @@ import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener'
 import type {
   AppConfig,
   BatchResolveResult,
+  BookProbeResult,
   DownloadRequest,
   HealthInfo,
   JsonResponse,
@@ -73,6 +74,12 @@ export const Api = {
 
   getSuggestions: (kw: string) =>
     requestJson<string[]>(`/suggestion?kw=${encodeURIComponent(kw)}`),
+
+  probeBook: (url: string, sourceId?: number) => {
+    const params = new URLSearchParams({ url })
+    if (sourceId) params.set('sourceId', String(sourceId))
+    return requestJson<BookProbeResult>(`/api/book/probe?${params.toString()}`)
+  },
 
   submitDownload: (reqs: DownloadRequest | DownloadRequest[]) =>
     requestJson<TaskSnapshot | TaskSnapshot[]>('/api/tasks/download', {

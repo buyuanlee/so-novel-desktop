@@ -56,9 +56,12 @@ public class CrawlUtils {
     }
 
     public long randomInterval(AppConfig config, boolean isRetry) {
-        return ThreadLocalRandom.current().nextLong(
-                isRetry ? config.getRetryMinInterval() : config.getMinInterval(),
-                isRetry ? config.getRetryMaxInterval() : config.getMaxInterval());
+        long min = Math.max(0, isRetry ? config.getRetryMinInterval() : config.getMinInterval());
+        long max = Math.max(0, isRetry ? config.getRetryMaxInterval() : config.getMaxInterval());
+        if (max <= min) {
+            return min;
+        }
+        return ThreadLocalRandom.current().nextLong(min, max);
     }
 
     /**

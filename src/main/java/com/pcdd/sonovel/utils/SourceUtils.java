@@ -249,14 +249,7 @@ public class SourceUtils {
 
         for (Rule r : rules) {
             completionService.submit(() -> {
-                SourceInfo source = SourceInfo.builder()
-                        .id(r.getId())
-                        .name(r.getName())
-                        .url(r.getUrl())
-                        .comment(r.getComment())
-                        .needProxy(r.isNeedProxy())
-                        .disabled(r.isDisabled())
-                        .build();
+                SourceInfo source = toSourceInfo(r);
                 try {
                     Call call = client.newCall(new Request.Builder()
                             .url(r.getUrl())
@@ -299,8 +292,24 @@ public class SourceUtils {
     }
 
     public List<SourceInfo> getActivatedSources() {
-        List<Rule> rules = SourceUtils.getActivatedRules();
-        return BeanUtil.copyToList(rules, SourceInfo.class);
+        return SourceUtils.getActivatedRules().stream()
+                .map(SourceUtils::toSourceInfo)
+                .toList();
+    }
+
+    private SourceInfo toSourceInfo(Rule r) {
+        boolean paginated = r.getChapter() != null && StrUtil.isNotBlank(r.getChapter().getNextPage());
+        Integer ruleConc = r.getCrawl() != null ? r.getCrawl().getConcurrency() : null;
+        return SourceInfo.builder()
+                .id(r.getId())
+                .name(r.getName())
+                .url(r.getUrl())
+                .comment(r.getComment())
+                .needProxy(r.isNeedProxy())
+                .disabled(r.isDisabled())
+                .paginatedChapter(paginated)
+                .ruleConcurrency(ruleConc)
+                .build();
     }
 
     public void printActivatedSources() {

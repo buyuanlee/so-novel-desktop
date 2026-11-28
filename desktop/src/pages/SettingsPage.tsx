@@ -280,6 +280,32 @@ export function SettingsPage({ config, onConfigSaved, onToast }: SettingsPagePro
               />
             </div>
           </div>
+
+          <div>
+            <label className="block text-xs font-medium text-stone-500 dark:text-zinc-400 mb-1">
+              同时下载书籍数 (1~4)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={4}
+              value={form.maxConcurrentBooks ?? 2}
+              onChange={(e) => updateField('maxConcurrentBooks', Number(e.target.value))}
+              className={inputCls}
+            />
+          </div>
+
+          <div className="md:col-span-2 flex items-end pb-2">
+            <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.overrideRuleCrawl === 1}
+                onChange={(e) => updateField('overrideRuleCrawl', e.target.checked ? 1 : 0)}
+                className="accent-indigo-600"
+              />
+              <span>全局覆盖书源自带低并发限速（使用上方自定义并发与间隔）</span>
+            </label>
+          </div>
         </div>
       </section>
 

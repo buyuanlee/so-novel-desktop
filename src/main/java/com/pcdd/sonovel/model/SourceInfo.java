@@ -13,6 +13,8 @@ public class SourceInfo {
     private String comment;
     private boolean needProxy;
     private boolean disabled;
+    private boolean paginatedChapter;
+    private Integer ruleConcurrency;
     private Integer delay;
     private Integer code;
 

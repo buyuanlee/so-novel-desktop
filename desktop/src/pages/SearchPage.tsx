@@ -10,9 +10,20 @@ import {
   ChevronDown,
   Loader2,
   X,
+  Zap,
+  Gauge,
 } from 'lucide-react'
 import { Api } from '../api/client'
-import type { AppConfig, ExportFormat, SearchResult, SourceInfo } from '../types'
+import { estimateBytesFromWordCount, formatBytes } from '../utils/format'
+import type {
+  AppConfig,
+  BookProbeResult,
+  ExportFormat,
+  LocalBookItem,
+  SearchResult,
+  SourceInfo,
+  SpeedMode,
+} from '../types'
 
 interface SearchHistoryEntry {
   keyword: string
@@ -23,14 +34,22 @@ interface SearchHistoryEntry {
 interface SearchPageProps {
   config: AppConfig
   sources: SourceInfo[]
+  localBooks: LocalBookItem[]
   onTaskQueued: () => void
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void
 }
 
 const HISTORY_KEY = 'sonovel_desktop_search_history'
+const SPEED_MODE_KEY = 'sonovel_desktop_speed_mode'
 const FORMATS: ExportFormat[] = ['epub', 'txt', 'pdf', 'html']
 
-export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPageProps) {
+export function SearchPage({
+  config,
+  sources,
+  localBooks,
+  onTaskQueued,
+  onToast,
+}: SearchPageProps) {
   const [mode, setMode] = useState<'aggregated' | 'single'>('aggregated')
   const [keyword, setKeyword] = useState('')
   const [selectedSourceId, setSelectedSourceId] = useState<number>(() => sources[0]?.id ?? 1)
@@ -40,8 +59,17 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
   const [loading, setLoading] = useState(false)
   const [results, setResults] = useState<SearchResult[]>([])
   const [filterText, setFilterText] = useState('')
+  const [onlyFastSources, setOnlyFastSources] = useState(false)
   const [suggestions, setSuggestions] = useState<string[]>([])
   const [showSuggestions, setShowSuggestions] = useState(false)
+  const [probeCache, setProbeCache] = useState<Record<string, BookProbeResult>>({})
+  const [probingUrls, setProbingUrls] = useState<Record<string, boolean>>({})
+
+  const [speedMode, setSpeedMode] = useState<SpeedMode>(() => {
+    const saved = localStorage.getItem(SPEED_MODE_KEY)
+    return saved === 'balanced' || saved === 'turbo' ? saved : 'rule'
+  })
+
   const [history, setHistory] = useState<SearchHistoryEntry[]>(() => {
     try {
       return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]')
@@ -56,6 +84,20 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null)
   const [page, setPage] = useState(1)
   const pageSize = 20
+
+  const sourceMap = useMemo(() => {
+    const map = new Map<number, SourceInfo>()
+    for (const s of sources) map.set(s.id, s)
+    return map
+  }, [sources])
+
+  const localBookMap = useMemo(() => {
+    const map = new Map<string, LocalBookItem>()
+    for (const b of localBooks) {
+      map.set(b.name.toLowerCase(), b)
+    }
+    return map
+  }, [localBooks])
 
   useEffect(() => {
     if (sources.length > 0 && !sources.some((s) => s.id === selectedSourceId)) {
@@ -85,16 +127,24 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
     return () => clearTimeout(timer)
   }, [keyword, mode])
 
+  const isFastSource = (sourceId: number) => {
+    const s = sourceMap.get(sourceId)
+    if (!s) return true
+    return !s.paginatedChapter && (!s.ruleConcurrency || s.ruleConcurrency >= 10)
+  }
+
   const filteredResults = useMemo(() => {
     const q = filterText.trim().toLowerCase()
-    if (!q) return results
-    return results.filter(
-      (r) =>
+    return results.filter((r) => {
+      if (onlyFastSources && !isFastSource(r.sourceId)) return false
+      if (!q) return true
+      return (
         r.bookName?.toLowerCase().includes(q) ||
         r.author?.toLowerCase().includes(q) ||
-        r.sourceName?.toLowerCase().includes(q),
-    )
-  }, [results, filterText])
+        r.sourceName?.toLowerCase().includes(q)
+      )
+    })
+  }, [results, filterText, onlyFastSources, sourceMap])
 
   const totalPages = Math.max(1, Math.ceil(filteredResults.length / pageSize))
   const pageItems = useMemo(
@@ -103,12 +153,33 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
   )
 
   const saveHistory = (kw: string, list: SearchResult[]) => {
-    const next = [{ keyword: kw, results: list.slice(0, 80), timestamp: Date.now() }, ...history.filter((h) => h.keyword !== kw)].slice(0, 12)
+    const next = [
+      { keyword: kw, results: list.slice(0, 80), timestamp: Date.now() },
+      ...history.filter((h) => h.keyword !== kw),
+    ].slice(0, 12)
     setHistory(next)
     try {
       localStorage.setItem(HISTORY_KEY, JSON.stringify(next))
     } catch {
       // ignore storage quota errors
+    }
+  }
+
+  const handleSpeedModeChange = (next: SpeedMode) => {
+    setSpeedMode(next)
+    localStorage.setItem(SPEED_MODE_KEY, next)
+  }
+
+  const handleProbe = async (item: SearchResult) => {
+    if (probingUrls[item.url]) return
+    setProbingUrls((prev) => ({ ...prev, [item.url]: true }))
+    try {
+      const probe = await Api.probeBook(item.url, item.sourceId)
+      setProbeCache((prev) => ({ ...prev, [item.url]: probe }))
+    } catch (e) {
+      onToast('error', (e as Error).message)
+    } finally {
+      setProbingUrls((prev) => ({ ...prev, [item.url]: false }))
     }
   }
 
@@ -174,12 +245,19 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
         author: item.author,
         format,
         language: config.language,
+        speedMode,
       })
       onTaskQueued()
       onToast('success', `已加入下载队列：《${item.bookName}》(${format.toUpperCase()})`)
     } catch (e) {
       onToast('error', (e as Error).message)
     }
+  }
+
+  const findLocalMatch = (item: SearchResult): LocalBookItem | undefined => {
+    const ext = defaultFormat === 'html' ? 'zip' : defaultFormat
+    const expected = `${item.bookName}(${item.author || ''}).${ext}`.toLowerCase()
+    return localBookMap.get(expected)
   }
 
   return (
@@ -214,19 +292,35 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
             </button>
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-stone-500 dark:text-zinc-400">
-            <span>默认导出格式</span>
-            <select
-              value={defaultFormat}
-              onChange={(e) => setDefaultFormat(e.target.value as ExportFormat)}
-              className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-            >
-              {FORMATS.map((fmt) => (
-                <option key={fmt} value={fmt}>
-                  {fmt.toUpperCase()}
-                </option>
-              ))}
-            </select>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-stone-500 dark:text-zinc-400">
+            <div className="flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-amber-500" />
+              <span>下载速率</span>
+              <select
+                value={speedMode}
+                onChange={(e) => handleSpeedModeChange(e.target.value as SpeedMode)}
+                className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+              >
+                <option value="rule">规则默认（稳妥）</option>
+                <option value="balanced">均衡加速（12线程）</option>
+                <option value="turbo">极速模式（32线程）</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span>默认格式</span>
+              <select
+                value={defaultFormat}
+                onChange={(e) => setDefaultFormat(e.target.value as ExportFormat)}
+                className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-200 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+              >
+                {FORMATS.map((fmt) => (
+                  <option key={fmt} value={fmt}>
+                    {fmt.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
@@ -239,7 +333,8 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
             >
               {sources.map((s) => (
                 <option key={s.id} value={s.id}>
-                  #{s.id} {s.name} {s.disabled ? '[已禁用]' : ''} {s.needProxy ? '[需代理]' : ''}
+                  #{s.id} {s.name} {s.paginatedChapter ? '[分页]' : '[单页快源]'}{' '}
+                  {s.ruleConcurrency ? `[限${s.ruleConcurrency}线程]` : ''} {s.disabled ? '[已禁用]' : ''}
                 </option>
               ))}
             </select>
@@ -369,8 +464,22 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
       {results.length > 0 ? (
         <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-stone-200/80 dark:border-zinc-800 shadow-xs overflow-hidden">
           <div className="px-5 py-3.5 border-b border-stone-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-            <div className="text-sm font-medium">
-              共找到 <span className="text-indigo-600 dark:text-indigo-400 font-semibold">{filteredResults.length}</span> 条结果
+            <div className="flex items-center gap-3">
+              <span className="text-sm font-medium">
+                共找到 <span className="text-indigo-600 dark:text-indigo-400 font-semibold">{filteredResults.length}</span> 条结果
+              </span>
+              <label className="inline-flex items-center gap-1.5 text-xs text-stone-500 dark:text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyFastSources}
+                  onChange={(e) => {
+                    setOnlyFastSources(e.target.checked)
+                    setPage(1)
+                  }}
+                  className="accent-indigo-600"
+                />
+                仅显示单页快源
+              </label>
             </div>
             <input
               type="text"
@@ -388,18 +497,25 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
             <table className="w-full text-sm">
               <thead>
                 <tr className="bg-stone-50/80 dark:bg-zinc-800/50 text-left text-xs text-stone-500 dark:text-zinc-400 border-b border-stone-100 dark:border-zinc-800">
-                  <th className="py-2.5 px-4 font-medium w-12">#</th>
+                  <th className="py-2.5 px-4 font-medium w-10">#</th>
                   <th className="py-2.5 px-4 font-medium">书名</th>
                   <th className="py-2.5 px-4 font-medium">作者</th>
                   <th className="py-2.5 px-4 font-medium">最新章节</th>
-                  <th className="py-2.5 px-4 font-medium">更新时间</th>
-                  <th className="py-2.5 px-4 font-medium">书源</th>
+                  <th className="py-2.5 px-4 font-medium">预估大小 / 字数</th>
+                  <th className="py-2.5 px-4 font-medium">书源速率</th>
                   <th className="py-2.5 px-4 font-medium text-right">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/80">
                 {pageItems.map((item, idx) => {
                   const globalIdx = (page - 1) * pageSize + idx
+                  const srcMeta = sourceMap.get(item.sourceId)
+                  const fast = isFastSource(item.sourceId)
+                  const probe = probeCache[item.url]
+                  const probing = Boolean(probingUrls[item.url])
+                  const wordEstBytes = estimateBytesFromWordCount(item.wordCount, defaultFormat)
+                  const localMatch = findLocalMatch(item)
+
                   return (
                     <tr
                       key={`${item.sourceId}-${item.url}-${globalIdx}`}
@@ -417,22 +533,66 @@ export function SearchPage({ config, sources, onTaskQueued, onToast }: SearchPag
                         </div>
                       </td>
                       <td className="py-3 px-4 text-stone-600 dark:text-zinc-300">{item.author || '—'}</td>
-                      <td className="py-3 px-4 text-stone-500 dark:text-zinc-400 max-w-[260px] truncate" title={item.latestChapter}>
+                      <td className="py-3 px-4 text-stone-500 dark:text-zinc-400 max-w-[220px] truncate" title={item.latestChapter}>
                         {item.latestChapter || '—'}
                       </td>
-                      <td className="py-3 px-4 text-xs text-stone-400 whitespace-nowrap">
-                        {item.lastUpdateTime || '—'}
+                      <td className="py-3 px-4 text-xs whitespace-nowrap">
+                        <div className="flex flex-col gap-0.5">
+                          {localMatch && (
+                            <span className="inline-flex items-center w-fit px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">
+                              本地已有 {formatBytes(localMatch.size)}
+                            </span>
+                          )}
+                          {probe ? (
+                            <span className="text-stone-700 dark:text-zinc-200 tabular-nums font-medium">
+                              {probe.chapterCount} 章 · 约 {formatBytes(probe.estimatedBytes[defaultFormat])}
+                            </span>
+                          ) : item.wordCount ? (
+                            <span className="text-stone-600 dark:text-zinc-300 tabular-nums">
+                              {item.wordCount}
+                              {wordEstBytes ? ` · ~${formatBytes(wordEstBytes)}` : ''}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={probing}
+                              onClick={() => handleProbe(item)}
+                              className="inline-flex items-center gap-1 w-fit px-2 py-0.5 rounded-md border border-stone-200 dark:border-zinc-700 text-[11px] text-stone-600 dark:text-zinc-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer"
+                            >
+                              {probing ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Gauge className="w-3 h-3" />
+                              )}
+                              {probing ? '探测中...' : '测大小'}
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <a
-                          href={item.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
-                        >
-                          <span>{item.sourceName || `#${item.sourceId}`}</span>
-                          <ExternalLink className="w-3 h-3 opacity-70" />
-                        </a>
+                        <div className="flex flex-col gap-0.5">
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+                          >
+                            <span>{item.sourceName || `#${item.sourceId}`}</span>
+                            <ExternalLink className="w-3 h-3 opacity-70" />
+                          </a>
+                          <div className="flex items-center gap-1">
+                            {fast ? (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                                单页快源
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 text-[10px]">
+                                {srcMeta?.paginatedChapter ? '章节分页' : '限速'}
+                                {srcMeta?.ruleConcurrency ? ` · 限${srcMeta.ruleConcurrency}线程` : ''}
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap relative">
                         <div className="inline-flex items-center rounded-lg border border-stone-200 dark:border-zinc-700 overflow-visible bg-white dark:bg-zinc-800">

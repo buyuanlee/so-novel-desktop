@@ -8,6 +8,7 @@ import {
   Search,
 } from 'lucide-react'
 import { Api, getBaseUrl, isTauriEnv } from '../api/client'
+import { formatBytes } from '../utils/format'
 import type { LocalBookItem } from '../types'
 
 interface BookshelfPageProps {
@@ -15,13 +16,6 @@ interface BookshelfPageProps {
   downloadPath: string
   onRefresh: () => void
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void
-}
-
-function formatSize(bytes: number): string {
-  if (!bytes) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
-  return `${(bytes / 1024 ** i).toFixed(i === 0 ? 0 : 2)} ${units[i]}`
 }
 
 function formatDate(ts: number): string {
@@ -157,7 +151,7 @@ export function BookshelfPage({ books, downloadPath, onRefresh, onToast }: Books
                         </span>
                       </td>
                       <td className="py-3 px-4 text-xs text-stone-500 tabular-nums">
-                        {formatSize(item.size)}
+                        {formatBytes(item.size)}
                       </td>
                       <td className="py-3 px-4 text-xs text-stone-500 tabular-nums">
                         {formatDate(item.timestamp)}

@@ -5,7 +5,9 @@ import com.pcdd.sonovel.model.AppConfig;
 import com.pcdd.sonovel.utils.EnvUtils;
 import lombok.SneakyThrows;
 import lombok.experimental.UtilityClass;
+import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
+import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 
@@ -25,7 +27,8 @@ import java.util.concurrent.TimeUnit;
 @UtilityClass
 public class OkHttpClientFactory {
 
-    public final int TIMEOUT = 120;
+    public final int TIMEOUT = 30;
+    public final int CONNECT_TIMEOUT = 15;
 
     public OkHttpClient create() {
         return create(null, false);
@@ -57,15 +60,21 @@ public class OkHttpClientFactory {
     }
 
     private OkHttpClient.Builder baseBuilder(AppConfig config) {
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(256);
+        dispatcher.setMaxRequestsPerHost(128);
+
         OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(new ConnectionPool(64, 5, TimeUnit.MINUTES))
                 .connectionSpecs(List.of(
                         ConnectionSpec.MODERN_TLS,
                         ConnectionSpec.COMPATIBLE_TLS, // 兼容老 TLS 网站
                         ConnectionSpec.CLEARTEXT       // 支持 HTTP 明文
                 ))
-                .connectTimeout(TIMEOUT, TimeUnit.SECONDS)
+                .connectTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
                 .readTimeout(TIMEOUT, TimeUnit.SECONDS)
-                .writeTimeout(TIMEOUT, TimeUnit.SECONDS)
+                .writeTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .followRedirects(true) // 自动跟随 301/302 跳转
                 .followSslRedirects(true)

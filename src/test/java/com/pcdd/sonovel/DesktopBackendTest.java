@@ -4,12 +4,18 @@ import cn.hutool.core.io.FileUtil;
 import com.pcdd.sonovel.context.HttpClientContext;
 import com.pcdd.sonovel.context.OkHttpClientFactory;
 import com.pcdd.sonovel.core.AppConfigLoader;
+import com.pcdd.sonovel.core.ChapterRenderer;
+import com.pcdd.sonovel.core.Source;
 import com.pcdd.sonovel.model.AppConfig;
+import com.pcdd.sonovel.model.Chapter;
+import com.pcdd.sonovel.model.SourceInfo;
+import com.pcdd.sonovel.utils.CrawlUtils;
 import com.pcdd.sonovel.utils.LogUtils;
 import com.pcdd.sonovel.utils.SourceUtils;
 import com.pcdd.sonovel.web.task.DownloadTaskManager;
 import com.pcdd.sonovel.web.task.DownloadTaskManager.DownloadRequest;
 import com.pcdd.sonovel.web.task.DownloadTaskManager.TaskSnapshot;
+import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -119,6 +125,58 @@ class DesktopBackendTest {
         TaskSnapshot cancelled = DownloadTaskManager.getInstance().cancel(created.getTaskId());
         assertTrue("CANCELLED".equals(cancelled.getStatus()) || "RUNNING".equals(cancelled.getStatus()) || "FAILED".equals(cancelled.getStatus()));
         DownloadTaskManager.getInstance().clearFinished();
+    }
+
+    @Test
+    void testOkHttpPoolAndSpeedOverrides() {
+        OkHttpClient client = OkHttpClientFactory.create(AppConfigLoader.APP_CONFIG);
+        assertTrue(client.dispatcher().getMaxRequests() >= 256);
+        assertTrue(client.dispatcher().getMaxRequestsPerHost() >= 128);
+
+        List<SourceInfo> sources = SourceUtils.getActivatedSources();
+        SourceInfo cappedSource = sources.stream()
+                .filter(s -> s.getRuleConcurrency() != null && s.getRuleConcurrency() <= 5)
+                .findFirst()
+                .orElseThrow();
+        assertTrue(cappedSource.getRuleConcurrency() <= 5);
+
+        AppConfig respectCfg = cn.hutool.core.bean.BeanUtil.copyProperties(AppConfigLoader.APP_CONFIG, AppConfig.class);
+        respectCfg.setSourceId(cappedSource.getId());
+        respectCfg.setConcurrency(32);
+        respectCfg.setOverrideRuleCrawl(0);
+        new Source(respectCfg);
+        assertEquals(cappedSource.getRuleConcurrency(), respectCfg.getConcurrency());
+
+        AppConfig turboCfg = cn.hutool.core.bean.BeanUtil.copyProperties(AppConfigLoader.APP_CONFIG, AppConfig.class);
+        turboCfg.setSourceId(cappedSource.getId());
+        turboCfg.setConcurrency(32);
+        turboCfg.setMinInterval(20);
+        turboCfg.setMaxInterval(20);
+        turboCfg.setOverrideRuleCrawl(1);
+        new Source(turboCfg);
+        assertEquals(32, turboCfg.getConcurrency());
+        assertEquals(20L, CrawlUtils.randomInterval(turboCfg));
+
+        // 章节渲染复用校验
+        turboCfg.setExtName("txt");
+        ChapterRenderer renderer = new ChapterRenderer(turboCfg);
+        Chapter rendered = renderer.process(Chapter.builder()
+                .title("第一章 测试")
+                .content("<p>第一段</p><p>第二段</p>")
+                .build());
+        assertTrue(rendered.getContent().contains("第一段"));
+        assertTrue(rendered.getContent().contains("第二段"));
+
+        // 速度与预估文件大小计算校验
+        TaskSnapshot snap = new TaskSnapshot();
+        snap.setFormat("epub");
+        snap.setIndex(100);
+        snap.setTotal(1000);
+        snap.setDownloadedBytes(1_000_000L);
+        DownloadTaskManager.updateSpeedAndEstimate(snap, 1000L, 11_000L);
+        assertEquals(10.0, snap.getChaptersPerSecond());
+        assertEquals(90L, snap.getEtaSeconds());
+        assertEquals(4_200_000L, snap.getEstimatedTotalBytes());
     }
 
 }

@@ -100,6 +100,7 @@ public class WebServer {
         context.addServlet(TaskQueueServlet.class, "/api/tasks/batch-resolve");
         context.addServlet(TaskQueueServlet.class, "/api/tasks/cancel");
         context.addServlet(TaskQueueServlet.class, "/api/tasks/clear");
+        context.addServlet(BookProbeServlet.class, "/api/book/probe");
         context.addServlet(LogTailServlet.class, "/api/logs");
 
         ServletHolder staticHolder = new ServletHolder("default", DefaultServlet.class);

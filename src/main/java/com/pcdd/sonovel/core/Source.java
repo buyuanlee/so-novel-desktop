@@ -31,7 +31,7 @@ public class Source {
     }
 
     private void applyCrawlSettings(Rule.Crawl crawl) {
-        if (crawl == null) return;
+        if (crawl == null || Integer.valueOf(1).equals(this.config.getOverrideRuleCrawl())) return;
         Opt.ofNullable(crawl.getConcurrency()).ifPresent(this.config::setConcurrency);
         Opt.ofNullable(crawl.getMinInterval()).ifPresent(this.config::setMinInterval);
         Opt.ofNullable(crawl.getMaxInterval()).ifPresent(this.config::setMaxInterval);

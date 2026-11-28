@@ -1,4 +1,5 @@
 export type ExportFormat = 'epub' | 'txt' | 'html' | 'pdf'
+export type SpeedMode = 'rule' | 'balanced' | 'turbo'
 
 export interface JsonResponse<T> {
   code: number
@@ -36,6 +37,8 @@ export interface AppConfig {
   maxRetries: number
   retryMinInterval: number
   retryMaxInterval: number
+  overrideRuleCrawl: number
+  maxConcurrentBooks: number
   webEnabled?: number
   webPort?: number
   qidianCookie: string
@@ -58,6 +61,18 @@ export interface SearchResult {
   wordCount?: string
 }
 
+export interface BookProbeResult {
+  url: string
+  sourceId: number
+  sourceName: string
+  bookName: string
+  author: string
+  intro?: string
+  latestChapter?: string
+  chapterCount: number
+  estimatedBytes: Record<ExportFormat, number>
+}
+
 export interface DownloadRequest {
   url: string
   sourceId?: number
@@ -67,6 +82,7 @@ export interface DownloadRequest {
   format?: string
   language?: string
   concurrency?: number | null
+  speedMode?: SpeedMode
 }
 
 export type TaskStatus = 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED'
@@ -81,10 +97,17 @@ export interface TaskSnapshot {
   format: string
   language: string
   concurrency?: number | null
+  speedMode?: SpeedMode | string
+  effectiveConcurrency: number
   status: TaskStatus
   stage: string
   index: number
   total: number
+  downloadedBytes: number
+  estimatedTotalBytes: number
+  outputSizeBytes: number
+  chaptersPerSecond: number
+  etaSeconds: number
   message: string
   outputFile?: string
   outputPath?: string
@@ -114,6 +137,8 @@ export interface SourceInfo {
   comment?: string
   needProxy: boolean
   disabled: boolean
+  paginatedChapter?: boolean
+  ruleConcurrency?: number | null
   delay?: number
   code?: number
 }

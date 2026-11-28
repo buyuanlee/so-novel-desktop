@@ -24,7 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 桌面端下载任务队列管理器
+ * 桌面端下载任务队列管理器（支持多书并行与实时速度/大小估算）
  */
 public final class DownloadTaskManager {
 
@@ -32,11 +32,9 @@ public final class DownloadTaskManager {
     private static final Set<String> ALLOWED_FORMATS = Set.of("epub", "txt", "html", "pdf");
     private static final Set<String> ALLOWED_LANGUAGES = Set.of("", "zh-cn", "zh-tw", "zh-hant");
 
-    private final ExecutorService queueExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "sonovel-download-queue");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService workerPool = Executors.newVirtualThreadPerTaskExecutor();
+    private final Object slotLock = new Object();
+    private int activeRunningCount = 0;
 
     private final Map<String, TaskHolder> tasks = new ConcurrentHashMap<>();
     private final List<String> taskOrder = Collections.synchronizedList(new ArrayList<>());
@@ -58,6 +56,10 @@ public final class DownloadTaskManager {
         private String format;
         private String language;
         private Integer concurrency;
+        private String speedMode; // rule | balanced | turbo
+        private Integer overrideRuleCrawl;
+        private Integer minInterval;
+        private Integer maxInterval;
     }
 
     @Data
@@ -84,10 +86,17 @@ public final class DownloadTaskManager {
         private String format;
         private String language;
         private Integer concurrency;
+        private String speedMode;
+        private int effectiveConcurrency;
         private String status;   // QUEUED | RUNNING | DONE | FAILED | CANCELLED
         private String stage;    // queued | toc | downloading | merging | done | error | cancelled
         private long index;
         private long total;
+        private long downloadedBytes;
+        private long estimatedTotalBytes;
+        private long outputSizeBytes;
+        private double chaptersPerSecond;
+        private long etaSeconds;
         private String message;
         private String outputFile;
         private String outputPath;
@@ -98,10 +107,13 @@ public final class DownloadTaskManager {
 
     private static class TaskHolder {
         final TaskSnapshot snapshot;
+        final DownloadRequest request;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile long downloadStartedAt = 0L;
 
-        TaskHolder(TaskSnapshot snapshot) {
+        TaskHolder(TaskSnapshot snapshot, DownloadRequest request) {
             this.snapshot = snapshot;
+            this.request = request;
         }
     }
 
@@ -141,22 +153,24 @@ public final class DownloadTaskManager {
         snap.setFormat(format);
         snap.setLanguage(language);
         snap.setConcurrency(concurrency);
+        snap.setSpeedMode(StrUtil.blankToDefault(req.getSpeedMode(), "rule"));
         snap.setStatus("QUEUED");
         snap.setStage("queued");
         snap.setIndex(0);
         snap.setTotal(0);
-        snap.setMessage("等待队列执行...");
+        snap.setEtaSeconds(-1);
+        snap.setMessage("等待队列调度...");
         snap.setCreatedAt(now);
         snap.setUpdatedAt(now);
 
-        TaskHolder holder = new TaskHolder(snap);
+        TaskHolder holder = new TaskHolder(snap, req);
         tasks.put(snap.getTaskId(), holder);
         synchronized (taskOrder) {
             taskOrder.add(0, snap.getTaskId());
         }
         broadcast(snap);
 
-        queueExecutor.submit(() -> executeTask(holder));
+        workerPool.submit(() -> runWithConcurrencySlot(holder));
         return copySnapshot(snap);
     }
 
@@ -194,6 +208,9 @@ public final class DownloadTaskManager {
             throw new IllegalArgumentException("任务不存在: " + taskId);
         }
         holder.cancelled.set(true);
+        synchronized (slotLock) {
+            slotLock.notifyAll();
+        }
         synchronized (holder.snapshot) {
             String status = holder.snapshot.getStatus();
             if ("QUEUED".equals(status)) {
@@ -276,6 +293,36 @@ public final class DownloadTaskManager {
         return res;
     }
 
+    private void runWithConcurrencySlot(TaskHolder holder) {
+        synchronized (slotLock) {
+            while (!holder.cancelled.get()) {
+                int maxBooks = Optional.ofNullable(AppConfigLoader.APP_CONFIG.getMaxConcurrentBooks()).orElse(2);
+                maxBooks = Math.max(1, Math.min(4, maxBooks));
+                if (activeRunningCount < maxBooks) {
+                    activeRunningCount++;
+                    break;
+                }
+                try {
+                    slotLock.wait(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        try {
+            executeTask(holder);
+        } finally {
+            synchronized (slotLock) {
+                if (activeRunningCount > 0) {
+                    activeRunningCount--;
+                }
+                slotLock.notifyAll();
+            }
+        }
+    }
+
     private void executeTask(TaskHolder holder) {
         TaskSnapshot snap = holder.snapshot;
         if (holder.cancelled.get()) {
@@ -298,29 +345,27 @@ public final class DownloadTaskManager {
         }
 
         try {
-            AppConfig cfg = BeanUtil.copyProperties(AppConfigLoader.APP_CONFIG, AppConfig.class);
-            cfg.setSourceId(snap.getSourceId());
-            cfg.setExtName(snap.getFormat());
-            if (StrUtil.isNotBlank(snap.getLanguage())) {
-                cfg.setLanguage(snap.getLanguage());
-            }
-            if (snap.getConcurrency() != null) {
-                cfg.setConcurrency(snap.getConcurrency());
-            }
-            cfg.setWebEnabled(1);
-            cfg.setEnableProgressbar(0);
-
+            AppConfig cfg = buildTaskConfig(holder.request, snap);
             Crawler crawler = new Crawler(cfg);
             Crawler.CrawlOutcome outcome = crawler.crawlWithProgress(snap.getUrl(), holder.cancelled,
-                    (stage, index, total, message) -> {
+                    (stage, index, total, downloadedBytes, effectiveConcurrency, message) -> {
                         synchronized (snap) {
+                            long now = System.currentTimeMillis();
                             snap.setStage(stage);
                             snap.setIndex(index);
                             snap.setTotal(total);
+                            snap.setDownloadedBytes(downloadedBytes);
+                            if (effectiveConcurrency > 0) {
+                                snap.setEffectiveConcurrency(effectiveConcurrency);
+                            }
+                            if ("downloading".equals(stage) && holder.downloadStartedAt == 0L) {
+                                holder.downloadStartedAt = now;
+                            }
+                            updateSpeedAndEstimate(snap, holder.downloadStartedAt, now);
                             if (StrUtil.isNotBlank(message)) {
                                 snap.setMessage(message);
                             }
-                            snap.setUpdatedAt(System.currentTimeMillis());
+                            snap.setUpdatedAt(now);
                             broadcast(snap);
                         }
                     });
@@ -330,6 +375,14 @@ public final class DownloadTaskManager {
                 snap.setStage("done");
                 snap.setIndex(outcome.getChapterCount());
                 snap.setTotal(outcome.getChapterCount());
+                snap.setDownloadedBytes(outcome.getDownloadedBytes());
+                snap.setEffectiveConcurrency(outcome.getEffectiveConcurrency());
+                snap.setOutputSizeBytes(outcome.getOutputSizeBytes());
+                snap.setEstimatedTotalBytes(outcome.getOutputSizeBytes());
+                snap.setEtaSeconds(0);
+                if (outcome.getTotalTimeSeconds() > 0) {
+                    snap.setChaptersPerSecond(NumberUtil.round(outcome.getChapterCount() / outcome.getTotalTimeSeconds(), 2).doubleValue());
+                }
                 if (StrUtil.isNotBlank(outcome.getBookName())) {
                     snap.setBookName(outcome.getBookName());
                 }
@@ -347,6 +400,7 @@ public final class DownloadTaskManager {
             synchronized (snap) {
                 snap.setStatus("CANCELLED");
                 snap.setStage("cancelled");
+                snap.setEtaSeconds(-1);
                 snap.setMessage("任务已取消");
                 snap.setUpdatedAt(System.currentTimeMillis());
                 broadcast(snap);
@@ -355,10 +409,76 @@ public final class DownloadTaskManager {
             synchronized (snap) {
                 snap.setStatus("FAILED");
                 snap.setStage("error");
+                snap.setEtaSeconds(-1);
                 snap.setMessage(StrUtil.emptyToDefault(t.getMessage(), t.getClass().getSimpleName()));
                 snap.setUpdatedAt(System.currentTimeMillis());
                 broadcast(snap);
             }
+        }
+    }
+
+    private AppConfig buildTaskConfig(DownloadRequest req, TaskSnapshot snap) {
+        AppConfig cfg = BeanUtil.copyProperties(AppConfigLoader.APP_CONFIG, AppConfig.class);
+        cfg.setSourceId(snap.getSourceId());
+        cfg.setExtName(snap.getFormat());
+        if (StrUtil.isNotBlank(snap.getLanguage())) {
+            cfg.setLanguage(snap.getLanguage());
+        }
+        cfg.setWebEnabled(1);
+        cfg.setEnableProgressbar(0);
+
+        String mode = StrUtil.blankToDefault(req.getSpeedMode(), "rule").toLowerCase();
+        if ("balanced".equals(mode)) {
+            cfg.setOverrideRuleCrawl(1);
+            cfg.setConcurrency(req.getConcurrency() != null ? req.getConcurrency() : 12);
+            cfg.setMinInterval(req.getMinInterval() != null ? req.getMinInterval() : 80);
+            cfg.setMaxInterval(req.getMaxInterval() != null ? req.getMaxInterval() : 180);
+        } else if ("turbo".equals(mode)) {
+            cfg.setOverrideRuleCrawl(1);
+            cfg.setConcurrency(req.getConcurrency() != null ? req.getConcurrency() : 32);
+            cfg.setMinInterval(req.getMinInterval() != null ? req.getMinInterval() : 20);
+            cfg.setMaxInterval(req.getMaxInterval() != null ? req.getMaxInterval() : 80);
+        } else {
+            if (req.getOverrideRuleCrawl() != null) {
+                cfg.setOverrideRuleCrawl(req.getOverrideRuleCrawl() == 1 ? 1 : 0);
+            }
+            if (req.getConcurrency() != null) {
+                cfg.setConcurrency(req.getConcurrency());
+                cfg.setOverrideRuleCrawl(1);
+            }
+            if (req.getMinInterval() != null) {
+                cfg.setMinInterval(req.getMinInterval());
+            }
+            if (req.getMaxInterval() != null) {
+                cfg.setMaxInterval(req.getMaxInterval());
+            }
+        }
+        return cfg;
+    }
+
+    public static void updateSpeedAndEstimate(TaskSnapshot snap, long downloadStartedAt, long now) {
+        if (snap.getIndex() <= 0 || snap.getTotal() <= 0) {
+            snap.setChaptersPerSecond(0);
+            snap.setEtaSeconds(-1);
+            snap.setEstimatedTotalBytes(0);
+            return;
+        }
+        if (downloadStartedAt > 0 && now > downloadStartedAt) {
+            double elapsedSec = Math.max(0.2, (now - downloadStartedAt) / 1000.0);
+            double rate = snap.getIndex() / elapsedSec;
+            snap.setChaptersPerSecond(NumberUtil.round(rate, 2).doubleValue());
+            long remainingChapters = Math.max(0, snap.getTotal() - snap.getIndex());
+            snap.setEtaSeconds(rate > 0 ? Math.round(remainingChapters / rate) : -1);
+        }
+        if (snap.getDownloadedBytes() > 0) {
+            double avgPerChapter = (double) snap.getDownloadedBytes() / snap.getIndex();
+            double factor = switch (StrUtil.nullToEmpty(snap.getFormat()).toLowerCase()) {
+                case "epub" -> 0.42;
+                case "html" -> 0.45;
+                case "pdf" -> 1.35;
+                default -> 1.0;
+            };
+            snap.setEstimatedTotalBytes(Math.round(avgPerChapter * snap.getTotal() * factor));
         }
     }
 

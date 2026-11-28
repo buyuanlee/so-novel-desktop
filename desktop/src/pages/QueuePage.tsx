@@ -10,6 +10,7 @@ import {
   ChevronUp,
 } from 'lucide-react'
 import { Api, isTauriEnv } from '../api/client'
+import { formatBytes, formatEta } from '../utils/format'
 import type { LogsPayload, TaskSnapshot } from '../types'
 
 interface QueuePageProps {
@@ -82,7 +83,7 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
           <div>
             <h2 className="text-base font-semibold">下载任务队列</h2>
             <p className="text-xs text-stone-500 dark:text-zinc-400 mt-0.5">
-              队列按书籍顺序稳定执行，单本书内部通过 Java 虚拟线程并发抓取
+              支持多书并发调度，实时显示章节速率、已抓取字节、预估总大小与最终成品体积
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -120,7 +121,7 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
                   className="p-4 rounded-xl bg-stone-50/80 dark:bg-zinc-800/60 border border-stone-200/70 dark:border-zinc-700/70 space-y-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span className="font-semibold text-sm truncate">《{t.bookName}》</span>
                       {t.author && (
                         <span className="text-xs text-stone-500 dark:text-zinc-400">{t.author}</span>
@@ -128,6 +129,16 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
                       <span className="px-2 py-0.5 rounded-md bg-stone-200/70 dark:bg-zinc-700 text-[11px] font-medium uppercase">
                         {t.format}
                       </span>
+                      {t.effectiveConcurrency > 0 && (
+                        <span className="px-2 py-0.5 rounded-md bg-stone-100 dark:bg-zinc-800 text-[11px] text-stone-600 dark:text-zinc-300 border border-stone-200/70 dark:border-zinc-700 tabular-nums">
+                          {t.effectiveConcurrency} 并发
+                        </span>
+                      )}
+                      {t.status === 'DONE' && t.outputSizeBytes > 0 && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium tabular-nums">
+                          {formatBytes(t.outputSizeBytes)}
+                        </span>
+                      )}
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
                           t.status === 'DONE'
@@ -190,11 +201,25 @@ export function QueuePage({ tasks, onRefreshTasks, onToast }: QueuePageProps) {
                     />
                   </div>
 
-                  <div className="flex items-center justify-between text-xs text-stone-500 dark:text-zinc-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500 dark:text-zinc-400">
                     <span className="truncate">{t.message || t.sourceName}</span>
-                    <span className="tabular-nums shrink-0 ml-3">
-                      {t.total > 0 ? `${t.index} / ${t.total} (${pct}%)` : t.sourceName}
-                    </span>
+                    <div className="flex items-center gap-3 tabular-nums shrink-0">
+                      {t.status === 'RUNNING' && t.downloadedBytes > 0 && (
+                        <span>
+                          已下 {formatBytes(t.downloadedBytes)}
+                          {t.estimatedTotalBytes > 0 ? ` / 预估 ~${formatBytes(t.estimatedTotalBytes)}` : ''}
+                        </span>
+                      )}
+                      {t.chaptersPerSecond > 0 && (
+                        <span>{t.chaptersPerSecond.toFixed(1)} 章/秒</span>
+                      )}
+                      {t.status === 'RUNNING' && t.etaSeconds > 0 && (
+                        <span>剩余 {formatEta(t.etaSeconds)}</span>
+                      )}
+                      <span>
+                        {t.total > 0 ? `${t.index} / ${t.total} (${pct}%)` : t.sourceName}
+                      </span>
+                    </div>
                   </div>
                 </div>
               )
