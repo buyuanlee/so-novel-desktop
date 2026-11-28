@@ -8,10 +8,12 @@ import com.pcdd.sonovel.core.ChapterRenderer;
 import com.pcdd.sonovel.core.Crawler;
 import com.pcdd.sonovel.core.Source;
 import com.pcdd.sonovel.handler.CrawlerPostHandler;
+import com.pcdd.sonovel.handler.EpubMergeHandler;
 import com.pcdd.sonovel.model.AppConfig;
 import com.pcdd.sonovel.model.Chapter;
 import com.pcdd.sonovel.model.Rule.Book;
 import com.pcdd.sonovel.model.SourceInfo;
+import com.pcdd.sonovel.utils.CoverImageUtils;
 import com.pcdd.sonovel.utils.CrawlUtils;
 import com.pcdd.sonovel.utils.LogUtils;
 import com.pcdd.sonovel.utils.SourceUtils;
@@ -204,6 +206,51 @@ class DesktopBackendTest {
             assertThrows(IllegalStateException.class, () -> new CrawlerPostHandler(cfg).handle(missingDir));
         } finally {
             com.pcdd.sonovel.context.BookContext.clear();
+        }
+    }
+
+    @Test
+    void testCoverUrlNormalizationFallbackAndEpubCover(@TempDir Path tempDir) throws Exception {
+        assertEquals(
+                "https://www.d8zw.com/images/0/102/102s.jpg",
+                CoverImageUtils.normalizeCoverUrl("//www.d8zw.com/images/0/102/102s.jpg", "https://www.d8zw.com/0/102/")
+        );
+        assertEquals(
+                "https://www.d8zw.com/images/nocover.jpg",
+                CoverImageUtils.normalizeCoverUrl("/images/nocover.jpg", "https://www.d8zw.com/0/102/")
+        );
+
+        Book book = new Book();
+        book.setBookName("凡人修仙传");
+        book.setAuthor("忘语");
+        book.setIntro("测试简介");
+        book.setCoverUrl("https://bookcover.yuewen.com/qdbimg/no-cover");
+
+        byte[] fallbackBytes = CoverImageUtils.resolveCoverBytes(book);
+        assertNotNull(fallbackBytes);
+        assertTrue(fallbackBytes.length > 1000);
+        var decoded = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(fallbackBytes));
+        assertNotNull(decoded);
+        assertEquals(600, decoded.getWidth());
+        assertEquals(800, decoded.getHeight());
+
+        File saveDir = tempDir.resolve("凡人修仙传 (忘语) EPUB").toFile();
+        FileUtil.mkdir(saveDir);
+        FileUtil.writeUtf8String("<html><head><title>第一章</title></head><body><p>正文测试</p></body></html>",
+                new File(saveDir, "1_第一章.html"));
+
+        new EpubMergeHandler().handle(book, saveDir);
+        File epubFile = tempDir.resolve("凡人修仙传(忘语).epub").toFile();
+        assertTrue(epubFile.exists());
+
+        try (var zip = new java.util.zip.ZipFile(epubFile)) {
+            assertNotNull(zip.getEntry("OEBPS/cover.jpg"));
+            assertNotNull(zip.getEntry("OEBPS/cover.html"));
+            var opfEntry = zip.getEntry("OEBPS/content.opf");
+            assertNotNull(opfEntry);
+            String opf = new String(zip.getInputStream(opfEntry).readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(opf.contains("cover.jpg"));
+            assertTrue(opf.contains("cover.html"));
         }
     }
 

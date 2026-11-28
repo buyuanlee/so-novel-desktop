@@ -4,8 +4,8 @@ import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.io.resource.ResourceUtil;
 import cn.hutool.core.lang.Console;
 import cn.hutool.core.util.StrUtil;
-import cn.hutool.http.HttpUtil;
 import com.pcdd.sonovel.model.Rule.Book;
+import com.pcdd.sonovel.utils.CoverImageUtils;
 import com.pcdd.sonovel.utils.FileUtils;
 import io.documentnode.epub4j.domain.*;
 import io.documentnode.epub4j.epub.EpubWriter;
@@ -40,15 +40,21 @@ public class EpubMergeHandler implements PostProcessingHandler {
         meta.addTitle(b.getBookName());
         meta.setAuthors(List.of(new Author(b.getAuthor())));
         meta.addDescription(b.getIntro());
-        // 下载封面失败会导致生成 epub 中断
+
+        boolean hasCoverPage = false;
         try {
-            byte[] bytes = HttpUtil.downloadBytes(b.getCoverUrl());
-            book.setCoverImage(new Resource(bytes, "cover.jpg"));
-            // 添加封面页
-            book.addSection("封面", new Resource(ResourceUtil.readBytes("templates/chapter_cover.html"), COVER_NAME));
+            byte[] coverBytes = CoverImageUtils.resolveCoverBytes(b);
+            if (coverBytes != null && coverBytes.length > 0) {
+                book.setCoverImage(new Resource(coverBytes, "cover.jpg"));
+                Resource coverPage = new Resource(ResourceUtil.readBytes("templates/chapter_cover.html"), COVER_NAME);
+                book.addSection("封面", coverPage);
+                book.getGuide().addReference(new GuideReference(coverPage, GuideReference.COVER, "封面"));
+                hasCoverPage = true;
+            }
         } catch (Exception e) {
-            Console.error(render("EPUB 最新封面 {} 下载失败：{}", "red"), b.getCoverUrl(), e.getMessage());
+            Console.error(render("EPUB 封面 {} 处理失败：{}", "red"), b.getCoverUrl(), e.getMessage());
         }
+
         // 不设置会导致 Apple Books 无法使用苹方字体
         meta.setLanguage("zh");
         meta.setDates(List.of(new io.documentnode.epub4j.domain.Date(new Date())));
@@ -67,8 +73,9 @@ public class EpubMergeHandler implements PostProcessingHandler {
             book.addSection(title, new Resource(id, FileUtil.readBytes(file), id + ".html", MediaTypes.XHTML));
         }
 
-        // 设置 guide，用于指定封面
-        book.getGuide().addReference(new GuideReference(new Resource(ResourceUtil.readBytes("templates/chapter_cover.html"), COVER_NAME), "封面", COVER_NAME));
+        if (!hasCoverPage) {
+            Console.log("未生成封面页，已跳过 cover guide 引用");
+        }
         EpubWriter epubWriter = new EpubWriter();
         epubWriter.write(book, new FileOutputStream(StrUtil.format("{}/{}({}).epub", saveDir.getParent(), b.getBookName(), b.getAuthor())));
     }

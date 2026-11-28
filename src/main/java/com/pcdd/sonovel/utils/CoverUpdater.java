@@ -48,7 +48,8 @@ public class CoverUpdater {
      */
     public String fetchCover(Book book, String coverUrl) {
         Console.log("<== 正在获取最新封面地址...");
-        book.setCoverUrl(StrUtil.emptyToDefault(coverUrl, DEFAULT_COVER));
+        String normalizedFallback = CoverImageUtils.normalizeCoverUrl(coverUrl, book != null ? book.getUrl() : null);
+        book.setCoverUrl(StrUtil.emptyToDefault(normalizedFallback, DEFAULT_COVER));
 
         if (StrUtil.isBlank(book.getBookName())) {
             return book.getCoverUrl();
@@ -66,13 +67,20 @@ public class CoverUpdater {
             // 封面 url，分辨率大小
             Map<String, Integer> map = new HashMap<>();
             for (Future<String> future : futures) {
-                String url = future.get();
-                if (isValidCover(url)) {
-                    byte[] bytes = HttpDownloader.downloadBytes(url, TIMEOUT);
-                    try (InputStream imageStream = new ByteArrayInputStream(bytes)) {
-                        BufferedImage img = ImgUtil.read(imageStream);
-                        map.put(url, img.getWidth() * img.getHeight());
+                try {
+                    String url = CoverImageUtils.normalizeCoverUrl(future.get(), null);
+                    if (isValidCover(url)) {
+                        byte[] bytes = CoverImageUtils.downloadValidCoverBytes(url);
+                        if (bytes != null) {
+                            try (InputStream imageStream = new ByteArrayInputStream(bytes)) {
+                                BufferedImage img = ImgUtil.read(imageStream);
+                                if (img != null) {
+                                    map.put(url, img.getWidth() * img.getHeight());
+                                }
+                            }
+                        }
                     }
+                } catch (Exception ignored) {
                 }
             }
 

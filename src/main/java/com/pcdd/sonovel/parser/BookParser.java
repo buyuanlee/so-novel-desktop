@@ -10,6 +10,7 @@ import com.pcdd.sonovel.core.Source;
 import com.pcdd.sonovel.model.AppConfig;
 import com.pcdd.sonovel.model.Rule.Book;
 import com.pcdd.sonovel.utils.ChineseConverter;
+import com.pcdd.sonovel.utils.CoverImageUtils;
 import com.pcdd.sonovel.utils.CoverUpdater;
 import com.pcdd.sonovel.utils.CrawlUtils;
 import lombok.SneakyThrows;
@@ -41,7 +42,10 @@ public class BookParser extends Source {
         String bookName = HtmlExtractor.extract(document, r.getBookName());
         String author = HtmlExtractor.extract(document, r.getAuthor());
         Assert.isTrue(StrUtil.isAllNotEmpty(bookName, author), "详情页书名或作者不能为空！DOM:\n{}\n", document);
-        String defaultCoverUrl = HtmlExtractor.extract(document, r.getCoverUrl());
+        String defaultCoverUrl = CoverImageUtils.normalizeCoverUrl(
+                HtmlExtractor.extract(document, r.getCoverUrl()),
+                url
+        );
 
         // 部分书源的 meta 格式不标准，需自定义 meta 书源规则
         Book book = new Book();
